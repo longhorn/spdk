@@ -4378,6 +4378,7 @@ spdk_bs_opts_init(struct spdk_bs_opts *opts, size_t opts_size)
 	SET_FIELD(force_recover, false);
 	SET_FIELD(esnap_bs_dev_create, NULL);
 	SET_FIELD(esnap_ctx, NULL);
+	SET_FIELD(recovery_qd, 0);
 
 #undef FIELD_OK
 #undef SET_FIELD
@@ -4430,6 +4431,7 @@ struct spdk_bs_load_ctx {
 	spdk_blob_id				blobid;
 
 	bool					force_recover;
+	uint32_t				recovery_qd;
 
 	/* These fields are used in the spdk_bs_dump path. */
 	bool					dumping;
@@ -4492,6 +4494,7 @@ bs_alloc(struct spdk_bs_dev *dev, struct spdk_bs_opts *opts, struct spdk_blob_st
 	ctx->iter_cb_fn = opts->iter_cb_fn;
 	ctx->iter_cb_arg = opts->iter_cb_arg;
 	ctx->force_recover = opts->force_recover;
+	ctx->recovery_qd = opts->recovery_qd;
 
 	ctx->super = spdk_zmalloc(sizeof(*ctx->super), 0x1000, NULL,
 				  SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
@@ -4871,7 +4874,7 @@ bs_load_ctx_fail(struct spdk_bs_load_ctx *ctx, int bserrno)
 {
 	assert(bserrno != 0);
 
-	/* Release recovery buffers on every failure path. */
+	/* Release recovery buffers here for both serial and batched failure paths. */
 	spdk_free(ctx->page);
 	spdk_free(ctx->extent_pages);
 	free(ctx->extent_page_num);
@@ -5353,6 +5356,7 @@ bs_load_write_used_md(struct spdk_bs_load_ctx *ctx)
 {
 	uint64_t num_md_clusters, i;
 
+	/* Apply the same final checks to batched recovery and its serial fallback. */
 	num_md_clusters = spdk_divide_round_up((uint64_t)ctx->super->md_start + ctx->super->md_len,
 					       ctx->bs->pages_per_cluster);
 	for (i = 0; i < num_md_clusters; i++) {
@@ -5532,6 +5536,7 @@ bs_load_replay_md_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	uint32_t page_num;
 	struct spdk_blob_md_page *page;
 	bool valid;
+	int rc;
 
 	if (bserrno != 0) {
 		bs_load_ctx_fail(ctx, bserrno);
@@ -5556,8 +5561,10 @@ bs_load_replay_md_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 				SPDK_NOTICELOG("Recover: blob 0x%" PRIx32 "\n", page_num);
 				spdk_bit_array_set(ctx->bs->used_blobids, page_num);
 			}
-			if (bs_load_replay_md_parse_page(ctx, page)) {
-				bs_load_ctx_fail(ctx, -EILSEQ);
+			rc = bs_load_replay_md_parse_page(ctx, page);
+			if (rc != 0) {
+				/* Report memory pressure as is; other parse errors are invalid metadata. */
+				bs_load_ctx_fail(ctx, rc == -ENOMEM ? -ENOMEM : -EILSEQ);
 				return;
 			}
 			if (page->next != SPDK_INVALID_MD_PAGE) {
@@ -5610,12 +5617,778 @@ bs_load_replay_md(struct spdk_bs_load_ctx *ctx)
 	bs_load_replay_cur_md_page(ctx);
 }
 
+/* Recovery has three stages: discover roots, read their chains, then build used masks.
+ * Reads may run in parallel, but mask updates follow root-page order. Nothing is
+ * written until every discovered chain and its extent pages have been validated.
+ *
+ * Only a scan buffer allocation failure falls back to serial recovery, before any
+ * read. Any later read, validation or allocation error aborts the load. Broken
+ * chains are handled as in serial recovery, and both share the final checks and
+ * mask-write ordering.
+ */
+struct bs_recovery_chain {
+	uint32_t				current_page;
+	uint32_t				*page_nums;
+	/* Owns 4 KiB page copies until the batched context is released. QD bounds
+	 * concurrent reads, not the total memory retained across all chains.
+	 */
+	struct spdk_blob_md_page		*pages;
+	uint32_t				page_count;
+	uint32_t				page_cap;
+	bool					active;
+	/* The chain ended at an invalid page. Its blob ID stays free, but its extent
+	 * pages and clusters stay claimed.
+	 */
+	bool					broken;
+};
+
+struct bs_recovery_replay_slot {
+	uint32_t				chain_idx;
+	uint32_t				page_num;
+};
+
+struct bs_recovery_scan_slot {
+	uint32_t				start_page;
+	uint32_t				page_count;
+};
+
+/* Maximum bytes to read per scan I/O, so larger metadata pages do not grow the DMA buffer. */
+#define BS_RECOVERY_SCAN_CHUNK_SIZE			(1024 * 1024)
+/* Initial root-page list capacity; grows as needed for blobstores with more blobs. */
+#define BS_RECOVERY_ROOT_PAGES_INITIAL_CAP		64
+/* Initial per-chain page capacity; most blob metadata chains are a single page. */
+#define BS_RECOVERY_CHAIN_PAGES_INITIAL_CAP		1
+
+struct bs_recovery_batched_ctx {
+	struct spdk_bs_load_ctx			*load_ctx;
+	uint32_t				scan_qd;
+	uint32_t				scan_pages_per_io;
+	uint32_t				replay_qd;
+
+	struct spdk_blob_md_page		*scan_pages;
+	struct bs_recovery_scan_slot		*scan_slots;
+	/* Pages that were valid metadata pages during discovery. */
+	struct spdk_bit_array			*scan_valid_pages;
+	uint32_t				scan_io_count;
+	uint32_t				next_scan_page;
+
+	uint32_t				*root_pages;
+	uint32_t				root_count;
+	uint32_t				root_cap;
+
+	struct bs_recovery_chain		*chains;
+	uint32_t				chain_count;
+	uint32_t				next_chain_idx;
+	uint32_t				active_chains;
+
+	struct spdk_blob_md_page		*replay_pages;
+	struct bs_recovery_replay_slot		*replay_slots;
+	uint32_t				replay_count;
+
+	uint32_t				commit_idx;
+};
+
+static void bs_recovery_commit_next_chain(struct bs_recovery_batched_ctx *bctx);
+static void bs_recovery_scan_submit(struct bs_recovery_batched_ctx *bctx);
+static void bs_recovery_start_replay(struct bs_recovery_batched_ctx *bctx);
+
+static uint32_t
+bs_recovery_qd(uint32_t configured_qd, uint32_t item_count)
+{
+	assert(item_count > 0);
+
+	return spdk_min(configured_qd, item_count);
+}
+
+static void
+bs_recovery_batched_free(struct bs_recovery_batched_ctx *bctx)
+{
+	uint32_t i;
+
+	if (bctx == NULL) {
+		return;
+	}
+
+	if (bctx->chains != NULL) {
+		for (i = 0; i < bctx->chain_count; i++) {
+			free(bctx->chains[i].page_nums);
+			free(bctx->chains[i].pages);
+		}
+	}
+
+	free(bctx->chains);
+	free(bctx->root_pages);
+	spdk_bit_array_free(&bctx->scan_valid_pages);
+	spdk_free(bctx->scan_pages);
+	free(bctx->scan_slots);
+	spdk_free(bctx->replay_pages);
+	free(bctx->replay_slots);
+	free(bctx);
+}
+
+static bool
+bs_recovery_pages_size_valid(uint64_t page_count, uint32_t md_page_size)
+{
+	return md_page_size != 0 && page_count <= SIZE_MAX / md_page_size;
+}
+
+static bool
+bs_recovery_array_size_valid(uint32_t count, size_t elem_size)
+{
+	return elem_size != 0 && count <= SIZE_MAX / elem_size;
+}
+
+static bool
+bs_recovery_chain_page_valid(struct bs_recovery_chain *chain, struct spdk_blob_md_page *page,
+			     uint32_t page_num)
+{
+	uint32_t crc;
+
+	crc = blob_md_page_calc_crc(page);
+	if (crc != page->crc) {
+		return false;
+	}
+
+	if (bs_load_cur_extent_page_valid(page)) {
+		return false;
+	}
+
+	if (page->sequence_num != chain->page_count) {
+		return false;
+	}
+
+	if (chain->page_count == 0 && page->id != bs_page_to_blobid(page_num)) {
+		return false;
+	}
+
+	if (chain->page_count != 0 && page->id != chain->pages[0].id) {
+		return false;
+	}
+
+	return true;
+}
+
+static int
+bs_recovery_add_root(struct bs_recovery_batched_ctx *bctx, uint32_t root_page)
+{
+	void *tmp;
+
+	if (bctx->root_count == bctx->root_cap) {
+		uint32_t new_cap;
+
+		if (bctx->root_cap > UINT32_MAX / 2) {
+			return -ENOMEM;
+		}
+		new_cap = bctx->root_cap == 0 ? BS_RECOVERY_ROOT_PAGES_INITIAL_CAP :
+			  bctx->root_cap * 2;
+		if (!bs_recovery_array_size_valid(new_cap, sizeof(*bctx->root_pages))) {
+			return -ENOMEM;
+		}
+
+		tmp = realloc(bctx->root_pages, new_cap * sizeof(*bctx->root_pages));
+		if (tmp == NULL) {
+			return -ENOMEM;
+		}
+		bctx->root_pages = tmp;
+		bctx->root_cap = new_cap;
+	}
+
+	bctx->root_pages[bctx->root_count++] = root_page;
+	return 0;
+}
+
+static int
+bs_recovery_chain_append_page(struct bs_recovery_chain *chain, struct spdk_blob_md_page *page,
+			      uint32_t page_num)
+{
+	uint32_t *new_page_nums;
+	struct spdk_blob_md_page *new_pages;
+
+	if (chain->page_count == chain->page_cap) {
+		uint32_t new_cap;
+
+		if (chain->page_cap > UINT32_MAX / 2) {
+			return -ENOMEM;
+		}
+		new_cap = chain->page_cap == 0 ? BS_RECOVERY_CHAIN_PAGES_INITIAL_CAP :
+			  chain->page_cap * 2;
+		if (!bs_recovery_array_size_valid(new_cap, sizeof(*chain->page_nums)) ||
+		    !bs_recovery_array_size_valid(new_cap, sizeof(*chain->pages))) {
+			return -ENOMEM;
+		}
+
+		new_page_nums = malloc(new_cap * sizeof(*new_page_nums));
+		if (new_page_nums == NULL) {
+			return -ENOMEM;
+		}
+
+		new_pages = malloc(new_cap * sizeof(*new_pages));
+		if (new_pages == NULL) {
+			free(new_page_nums);
+			return -ENOMEM;
+		}
+
+		if (chain->page_count != 0) {
+			memcpy(new_page_nums, chain->page_nums, chain->page_count * sizeof(*chain->page_nums));
+			memcpy(new_pages, chain->pages, chain->page_count * sizeof(*chain->pages));
+		}
+		free(chain->page_nums);
+		free(chain->pages);
+		chain->page_nums = new_page_nums;
+		chain->pages = new_pages;
+		chain->page_cap = new_cap;
+	}
+
+	chain->page_nums[chain->page_count] = page_num;
+	memcpy(&chain->pages[chain->page_count], page, sizeof(*page));
+	chain->page_count++;
+	return 0;
+}
+
+static void
+bs_recovery_batched_fail(struct bs_recovery_batched_ctx *bctx, int bserrno, const char *reason)
+{
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+
+	SPDK_ERRLOG("Batched blobstore recovery failed: %s (%d)\n", reason, bserrno);
+	/* Called after all submitted reads complete, so their buffers can be freed. */
+	bs_recovery_batched_free(bctx);
+	bs_load_ctx_fail(ctx, bserrno);
+}
+
+/* Use serial recovery if the scan buffers cannot be allocated. Call only before
+ * the first read. Later allocation failures fail the load: serial recovery would
+ * need the same memory. This releases bctx, and serial recovery may complete inline
+ * and release ctx too; callers must return without accessing either.
+ */
+static void
+bs_recovery_batched_fallback(struct bs_recovery_batched_ctx *bctx, const char *reason)
+{
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+
+	SPDK_WARNLOG("Falling back to serial blobstore recovery: %s\n", reason);
+	bs_recovery_batched_free(bctx);
+	bs_load_replay_md(ctx);
+}
+
+static bool
+bs_recovery_md_page_valid(struct spdk_blob_md_page *page)
+{
+	/* Live metadata pages always have a nonzero blob ID, so skip zeroed pages early. */
+	return page->id != 0 && blob_md_page_calc_crc(page) == page->crc &&
+	       !bs_load_cur_extent_page_valid(page);
+}
+
+static bool
+bs_recovery_scan_record_root(struct bs_recovery_batched_ctx *bctx,
+			     struct spdk_blob_md_page *page, uint32_t page_num)
+{
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+
+	/* Discovery also reads unused pages. Pages referenced by a discovered chain
+	 * must still pass replay validation.
+	 */
+	if (!bs_recovery_md_page_valid(page)) {
+		return true;
+	}
+	spdk_bit_array_set(bctx->scan_valid_pages, page_num);
+
+	if (page->sequence_num == 0 && page->id == bs_page_to_blobid(page_num)) {
+		/* Each page is scanned once, so there are at most md_len roots. */
+		assert(bctx->root_count < ctx->super->md_len);
+		if (bs_recovery_add_root(bctx, page_num) != 0) {
+			bs_recovery_batched_fail(bctx, -ENOMEM, "failed to record root page");
+			return false;
+		}
+	}
+
+	return true;
+}
+
+static void
+bs_recovery_scan_continue(struct bs_recovery_batched_ctx *bctx)
+{
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+
+	if (bctx->next_scan_page >= ctx->super->md_len) {
+		SPDK_NOTICELOG("Batched blobstore recovery discovered %" PRIu32 " root pages\n",
+			       bctx->root_count);
+		bs_recovery_start_replay(bctx);
+		return;
+	}
+
+	bs_recovery_scan_submit(bctx);
+}
+
+static void
+bs_recovery_finish(struct bs_recovery_batched_ctx *bctx)
+{
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+
+	SPDK_NOTICELOG("Batched blobstore recovery replayed metadata: roots=%" PRIu32 "\n",
+		       bctx->root_count);
+	bs_recovery_batched_free(bctx);
+	bs_load_write_used_md(ctx);
+}
+
+static void
+bs_recovery_commit_extent_pages_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+{
+	struct bs_recovery_batched_ctx *bctx = cb_arg;
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+	struct spdk_blob_md_page *page;
+	uint32_t page_num;
+	uint64_t i;
+	int rc;
+
+	/* This is the completion of the closed batch, not an individual extent read.
+	 * All reads have finished, so failure can safely release their buffers.
+	 */
+	bserrno = bs_load_batch_errno(seq, bserrno);
+	if (bserrno != 0) {
+		bs_recovery_batched_fail(bctx, bserrno, "extent page read failed");
+		return;
+	}
+
+	for (i = 0; i < ctx->num_extent_pages; i++) {
+		page = bs_load_md_page_at(ctx->extent_pages, ctx, i);
+		if (!bs_load_cur_extent_page_valid(page)) {
+			if (ctx->chain_broken && bs_load_broken_chain_extent_page_stale(page)) {
+				continue;
+			}
+			bs_recovery_batched_fail(bctx, -EILSEQ, "invalid extent page");
+			return;
+		}
+		if (page->next != SPDK_INVALID_MD_PAGE) {
+			bs_recovery_batched_fail(bctx, -EILSEQ, "invalid extent page");
+			return;
+		}
+
+		page_num = ctx->extent_page_num[i];
+		if (spdk_bit_array_get(ctx->bs->used_md_pages, page_num)) {
+			/* An interrupted snapshot operation can leave two roots sharing an
+			 * extent page. Its clusters are already accounted for; bs_load_iter()
+			 * will finish the snapshot repair after recovery.
+			 */
+			continue;
+		}
+		spdk_bit_array_set(ctx->bs->used_md_pages, page_num);
+		rc = bs_load_replay_md_parse_page(ctx, page);
+		if (rc != 0) {
+			bs_recovery_batched_fail(bctx, rc == -ENOMEM ? -ENOMEM : -EILSEQ,
+						 "failed to parse extent page");
+			return;
+		}
+	}
+
+	spdk_free(ctx->extent_pages);
+	ctx->extent_pages = NULL;
+	free(ctx->extent_page_num);
+	ctx->extent_page_num = NULL;
+	ctx->num_extent_pages = 0;
+	ctx->chain_broken = false;
+
+	bctx->commit_idx++;
+	bs_recovery_commit_next_chain(bctx);
+}
+
+static void
+bs_recovery_read_extent_pages(struct bs_recovery_batched_ctx *bctx)
+{
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+	spdk_bs_batch_t *batch;
+	uint64_t i, lba;
+	uint32_t page;
+
+	for (i = 0; i < ctx->num_extent_pages; i++) {
+		page = ctx->extent_page_num[i];
+		if (page >= ctx->super->md_len) {
+			bs_recovery_batched_fail(bctx, -EILSEQ, "extent page out of range");
+			return;
+		}
+	}
+
+	if (!bs_recovery_pages_size_valid(ctx->num_extent_pages, ctx->super->md_page_size)) {
+		bs_recovery_batched_fail(bctx, -ENOMEM, "extent page buffer size overflow");
+		return;
+	}
+
+	ctx->extent_pages = spdk_zmalloc(ctx->super->md_page_size * ctx->num_extent_pages, 0,
+					 NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+	if (ctx->extent_pages == NULL) {
+		bs_recovery_batched_fail(bctx, -ENOMEM, "failed to allocate extent page buffer");
+		return;
+	}
+
+	/* Commit waits for all extent pages of this chain before advancing to the next.
+	 * These reads form one batch; recovery_qd only limits scan and chain replay.
+	 */
+	batch = bs_load_sequence_to_batch(ctx->seq, bs_recovery_commit_extent_pages_cpl, bctx);
+	for (i = 0; i < ctx->num_extent_pages; i++) {
+		page = ctx->extent_page_num[i];
+		lba = bs_md_page_to_lba(ctx->bs, page);
+		bs_batch_read_dev(batch, bs_load_md_page_at(ctx->extent_pages, ctx, i), lba,
+				  bs_byte_to_lba(ctx->bs, ctx->super->md_page_size));
+	}
+	bs_batch_close(batch);
+}
+
+static void
+bs_recovery_commit_next_chain(struct bs_recovery_batched_ctx *bctx)
+{
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+	struct bs_recovery_chain *chain;
+	uint32_t i, page_num, blob_page;
+	int rc;
+
+	/* Commit follows root-page order. Updates remain in memory until all chains
+	 * pass validation; a failure discards them without writing masks.
+	 * All replay reads are done; release their buffers before allocating extent buffers.
+	 */
+	spdk_free(bctx->scan_pages);
+	bctx->scan_pages = NULL;
+	spdk_free(bctx->replay_pages);
+	bctx->replay_pages = NULL;
+	while (bctx->commit_idx < bctx->chain_count) {
+		chain = &bctx->chains[bctx->commit_idx];
+		if (chain->page_count == 0) {
+			bctx->commit_idx++;
+			continue;
+		}
+
+		/* Replay checked that the root page matches the blob ID, and roots are
+		 * distinct pages, so the blob ID is in range and not yet used.
+		 */
+		blob_page = bs_blobid_to_page(chain->pages[0].id);
+		assert(blob_page < ctx->super->md_len);
+		assert(!spdk_bit_array_get(ctx->bs->used_blobids, blob_page));
+
+		for (i = 0; i < chain->page_count; i++) {
+			page_num = chain->page_nums[i];
+			if (page_num >= ctx->super->md_len ||
+			    spdk_bit_array_get(ctx->bs->used_md_pages, page_num)) {
+				bs_recovery_batched_fail(bctx, -EILSEQ, "duplicate metadata page");
+				return;
+			}
+		}
+
+		spdk_spin_lock(&ctx->bs->used_lock);
+		for (i = 0; i < chain->page_count; i++) {
+			bs_claim_md_page(ctx->bs, chain->page_nums[i]);
+		}
+		spdk_spin_unlock(&ctx->bs->used_lock);
+		if (!chain->broken) {
+			SPDK_NOTICELOG("Recover: blob 0x%" PRIx32 "\n", blob_page);
+			spdk_bit_array_set(ctx->bs->used_blobids, blob_page);
+		}
+
+		for (i = 0; i < chain->page_count; i++) {
+			rc = bs_load_replay_md_parse_page(ctx, &chain->pages[i]);
+			if (rc != 0) {
+				bs_recovery_batched_fail(bctx, rc == -ENOMEM ? -ENOMEM : -EILSEQ,
+							 "failed to parse metadata chain");
+				return;
+			}
+		}
+
+		if (ctx->num_extent_pages != 0) {
+			/* Keep a broken chain's extent pages claimed, as serial recovery does. */
+			ctx->chain_broken = chain->broken;
+			bs_recovery_read_extent_pages(bctx);
+			return;
+		}
+
+		bctx->commit_idx++;
+	}
+
+	bs_recovery_finish(bctx);
+}
+
+static void bs_recovery_replay_submit(struct bs_recovery_batched_ctx *bctx);
+
+static void
+bs_recovery_replay_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+{
+	struct bs_recovery_batched_ctx *bctx = cb_arg;
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+	struct bs_recovery_chain *chain;
+	struct spdk_blob_md_page *page;
+	uint32_t i;
+
+	bserrno = bs_load_batch_errno(seq, bserrno);
+	if (bserrno != 0) {
+		bs_recovery_batched_fail(bctx, bserrno, "chain page read failed");
+		return;
+	}
+
+	for (i = 0; i < bctx->replay_count; i++) {
+		chain = &bctx->chains[bctx->replay_slots[i].chain_idx];
+		page = bs_load_md_page_at(bctx->replay_pages, ctx, i);
+		if (!bs_recovery_chain_page_valid(chain, page, bctx->replay_slots[i].page_num)) {
+			if (chain->page_count == 0) {
+				/* Discovery found a valid root here; the device returned different data. */
+				SPDK_ERRLOG("Invalid root metadata page %" PRIu32 "\n",
+					    bctx->replay_slots[i].page_num);
+				bs_recovery_batched_fail(bctx, -EILSEQ, "invalid root page");
+				return;
+			}
+			if (spdk_bit_array_get(bctx->scan_valid_pages, bctx->replay_slots[i].page_num) &&
+			    !bs_recovery_md_page_valid(page)) {
+				/* Discovery found a valid page here; the device returned different data. */
+				SPDK_ERRLOG("Invalid metadata page %" PRIu32 " in chain of blob 0x%" PRIx64 "\n",
+					    bctx->replay_slots[i].page_num, chain->pages[0].id);
+				bs_recovery_batched_fail(bctx, -EILSEQ, "invalid chain page");
+				return;
+			}
+			/* Same as serial recovery: an interrupted delete can leave this. */
+			SPDK_WARNLOG("Invalid metadata page %" PRIu32 " in chain of blob 0x%" PRIx64
+				     ", ignoring the blob and keeping its clusters claimed\n",
+				     bctx->replay_slots[i].page_num, chain->pages[0].id);
+			chain->broken = true;
+			chain->active = false;
+			bctx->active_chains--;
+			continue;
+		}
+		if (bs_recovery_chain_append_page(chain, page, bctx->replay_slots[i].page_num) != 0) {
+			bs_recovery_batched_fail(bctx, -ENOMEM, "failed to append chain page");
+			return;
+		}
+		if (page->next == SPDK_INVALID_MD_PAGE) {
+			chain->active = false;
+			bctx->active_chains--;
+		} else if (page->next >= ctx->super->md_len) {
+			bs_recovery_batched_fail(bctx, -EILSEQ, "next metadata page out of range");
+			return;
+		} else {
+			chain->current_page = page->next;
+		}
+	}
+
+	bs_recovery_replay_submit(bctx);
+}
+
+static void
+bs_recovery_replay_submit(struct bs_recovery_batched_ctx *bctx)
+{
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+	spdk_bs_batch_t *batch;
+	uint32_t i;
+	uint64_t lba;
+
+	/* Keep at most replay_qd chains active, reading one metadata page per active chain. */
+	while (bctx->active_chains < bctx->replay_qd && bctx->next_chain_idx < bctx->chain_count) {
+		bctx->chains[bctx->next_chain_idx].active = true;
+		bctx->active_chains++;
+		bctx->next_chain_idx++;
+	}
+
+	if (bctx->active_chains == 0) {
+		SPDK_NOTICELOG("Batched blobstore recovery replay completed: chains=%" PRIu32 "\n",
+			       bctx->chain_count);
+		spdk_bit_array_free(&bctx->scan_valid_pages);
+		bctx->commit_idx = 0;
+		bs_recovery_commit_next_chain(bctx);
+		return;
+	}
+
+	bctx->replay_count = 0;
+	batch = bs_load_sequence_to_batch(ctx->seq, bs_recovery_replay_cpl, bctx);
+	for (i = 0; i < bctx->chain_count && bctx->replay_count < bctx->replay_qd; i++) {
+		if (!bctx->chains[i].active) {
+			continue;
+		}
+		bctx->replay_slots[bctx->replay_count].chain_idx = i;
+		bctx->replay_slots[bctx->replay_count].page_num = bctx->chains[i].current_page;
+		lba = bs_md_page_to_lba(ctx->bs, bctx->chains[i].current_page);
+		bs_batch_read_dev(batch, bs_load_md_page_at(bctx->replay_pages, ctx, bctx->replay_count),
+				  lba, bs_byte_to_lba(ctx->bs, ctx->super->md_page_size));
+		bctx->replay_count++;
+	}
+	assert(bctx->replay_count > 0);
+	bs_batch_close(batch);
+}
+
+static void
+bs_recovery_start_replay(struct bs_recovery_batched_ctx *bctx)
+{
+	uint32_t i;
+
+	/* Phase 2: replay each discovered root chain with bounded concurrency. */
+	bctx->chain_count = bctx->root_count;
+	if (bctx->chain_count == 0) {
+		bs_recovery_finish(bctx);
+		return;
+	}
+
+	bctx->chains = calloc(bctx->chain_count, sizeof(*bctx->chains));
+	if (bctx->chains == NULL) {
+		bs_recovery_batched_fail(bctx, -ENOMEM, "failed to allocate recovery chains");
+		return;
+	}
+
+	for (i = 0; i < bctx->chain_count; i++) {
+		bctx->chains[i].current_page = bctx->root_pages[i];
+	}
+
+	/* Release the scan buffers before allocating the replay buffers. Valid-page bits
+	 * are kept until replay completes to tell a changed page from an interrupted delete.
+	 */
+	spdk_free(bctx->scan_pages);
+	bctx->scan_pages = NULL;
+	free(bctx->scan_slots);
+	bctx->scan_slots = NULL;
+
+	bctx->replay_qd = bs_recovery_qd(bctx->load_ctx->recovery_qd,
+					 bctx->chain_count);
+	SPDK_NOTICELOG("Batched blobstore recovery starting replay: chains=%" PRIu32
+		       " qd=%" PRIu32 "\n", bctx->chain_count, bctx->replay_qd);
+
+	if (!bs_recovery_pages_size_valid(bctx->replay_qd, bctx->load_ctx->super->md_page_size)) {
+		bs_recovery_batched_fail(bctx, -ENOMEM, "replay buffer size overflow");
+		return;
+	}
+
+	bctx->replay_pages = spdk_zmalloc((uint64_t)bctx->replay_qd * bctx->load_ctx->super->md_page_size,
+					  0, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+	bctx->replay_slots = calloc(bctx->replay_qd, sizeof(*bctx->replay_slots));
+	if (bctx->replay_pages == NULL || bctx->replay_slots == NULL) {
+		bs_recovery_batched_fail(bctx, -ENOMEM, "failed to allocate replay buffers");
+		return;
+	}
+
+	bs_recovery_replay_submit(bctx);
+}
+
+static void
+bs_recovery_scan_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+{
+	struct bs_recovery_batched_ctx *bctx = cb_arg;
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+	struct spdk_blob_md_page *page;
+	uint32_t i, j, page_num, page_index;
+
+	bserrno = bs_load_batch_errno(seq, bserrno);
+	if (bserrno != 0) {
+		/* Root discovery is incomplete. Never persist masks after a failed read. */
+		bs_recovery_batched_fail(bctx, bserrno, "root discovery read failed");
+		return;
+	}
+
+	for (i = 0; i < bctx->scan_io_count; i++) {
+		for (j = 0; j < bctx->scan_slots[i].page_count; j++) {
+			page_num = bctx->scan_slots[i].start_page + j;
+			page_index = i * bctx->scan_pages_per_io + j;
+			page = bs_load_md_page_at(bctx->scan_pages, ctx, page_index);
+			if (!bs_recovery_scan_record_root(bctx, page, page_num)) {
+				return;
+			}
+		}
+	}
+
+	bs_recovery_scan_continue(bctx);
+}
+
+static void
+bs_recovery_scan_submit(struct bs_recovery_batched_ctx *bctx)
+{
+	struct spdk_bs_load_ctx *ctx = bctx->load_ctx;
+	spdk_bs_batch_t *batch;
+	uint32_t i, page_count, page_index;
+	uint64_t lba, byte_count;
+
+	/* The super block defines metadata as the contiguous range
+	 * [md_start, md_start + md_len). Phase 1 can read larger ranges and
+	 * validate individual metadata pages in memory.
+	 */
+	bctx->scan_io_count = 0;
+	batch = bs_load_sequence_to_batch(ctx->seq, bs_recovery_scan_cpl, bctx);
+	for (i = 0; i < bctx->scan_qd && bctx->next_scan_page < ctx->super->md_len; i++) {
+		page_count = spdk_min(bctx->scan_pages_per_io,
+				      ctx->super->md_len - bctx->next_scan_page);
+		bctx->scan_slots[i].start_page = bctx->next_scan_page;
+		bctx->scan_slots[i].page_count = page_count;
+		page_index = i * bctx->scan_pages_per_io;
+		lba = bs_md_page_to_lba(ctx->bs, bctx->next_scan_page);
+		byte_count = (uint64_t)page_count * ctx->super->md_page_size;
+		bs_batch_read_dev(batch, bs_load_md_page_at(bctx->scan_pages, ctx, page_index), lba,
+				  bs_byte_to_lba(ctx->bs, byte_count));
+		bctx->next_scan_page += page_count;
+		bctx->scan_io_count++;
+	}
+	assert(bctx->scan_io_count > 0);
+	bs_batch_close(batch);
+}
+
+static void
+bs_load_replay_md_batched(struct spdk_bs_load_ctx *ctx)
+{
+	struct bs_recovery_batched_ctx *bctx;
+
+	/* Dirty recovery fast path:
+	 * 1. Batch scan the metadata region to discover root pages.
+	 * 2. Replay root chains with bounded concurrency, keeping pages local.
+	 * 3. Serially commit parsed chains and reuse the existing used-mask write path.
+	 * If the scan buffers cannot be allocated, fall back to serial recovery. Any
+	 * later failure before the mask writes begin fails the load without writing
+	 * masks; as in serial recovery, a failure during the writes can leave them
+	 * partially updated.
+	 */
+	if (ctx->super->md_len == 0) {
+		/* Keep the serial recovery behavior for an empty metadata range. */
+		bs_load_replay_md(ctx);
+		return;
+	}
+
+	bctx = calloc(1, sizeof(*bctx));
+	if (bctx == NULL) {
+		SPDK_WARNLOG("Falling back to serial blobstore recovery: "
+			     "failed to allocate recovery context\n");
+		bs_load_replay_md(ctx);
+		return;
+	}
+
+	bctx->load_ctx = ctx;
+	/* bs_recover() selects this path only when batched recovery is enabled. */
+	assert(ctx->recovery_qd > 1);
+
+	bctx->scan_pages_per_io = spdk_min(spdk_max(BS_RECOVERY_SCAN_CHUNK_SIZE /
+					   ctx->super->md_page_size, 1u), ctx->super->md_len);
+	bctx->scan_qd = bs_recovery_qd(ctx->recovery_qd,
+				       spdk_divide_round_up(ctx->super->md_len,
+						       bctx->scan_pages_per_io));
+
+	if (!bs_recovery_pages_size_valid((uint64_t)bctx->scan_qd * bctx->scan_pages_per_io,
+					  ctx->super->md_page_size)) {
+		bs_recovery_batched_fallback(bctx, "scan buffer size overflow");
+		return;
+	}
+	bctx->scan_pages = spdk_zmalloc((uint64_t)bctx->scan_qd * bctx->scan_pages_per_io *
+					ctx->super->md_page_size, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY,
+					SPDK_MALLOC_DMA);
+	bctx->scan_slots = calloc(bctx->scan_qd, sizeof(*bctx->scan_slots));
+	bctx->scan_valid_pages = spdk_bit_array_create(ctx->super->md_len);
+	if (bctx->scan_pages == NULL || bctx->scan_slots == NULL || bctx->scan_valid_pages == NULL) {
+		bs_recovery_batched_fallback(bctx, "failed to allocate scan buffers");
+		return;
+	}
+
+	SPDK_NOTICELOG("Starting batched blobstore recovery: md_len=%" PRIu32
+		       " recovery_qd=%" PRIu32 " scan_qd=%" PRIu32
+		       " scan_pages_per_io=%" PRIu32 "\n",
+		       ctx->super->md_len, ctx->recovery_qd, bctx->scan_qd,
+		       bctx->scan_pages_per_io);
+	bs_recovery_scan_submit(bctx);
+}
+
 static void
 bs_recover(struct spdk_bs_load_ctx *ctx)
 {
 	int		rc;
 
-	SPDK_NOTICELOG("Performing recovery on blobstore\n");
+	SPDK_NOTICELOG("Performing recovery on blobstore: clean=%" PRIu32
+		       " used_blobid_mask_len=%" PRIu32 " force_recover=%d recovery_qd=%" PRIu32 "\n",
+		       ctx->super->clean, ctx->super->used_blobid_mask_len,
+		       ctx->force_recover, ctx->recovery_qd);
 	rc = spdk_bit_array_resize(&ctx->bs->used_md_pages, ctx->super->md_len);
 	if (rc < 0) {
 		bs_load_ctx_fail(ctx, -ENOMEM);
@@ -5641,7 +6414,11 @@ bs_recover(struct spdk_bs_load_ctx *ctx)
 	}
 
 	ctx->bs->num_free_clusters = ctx->bs->total_clusters;
-	bs_load_replay_md(ctx);
+	if (ctx->recovery_qd > 1) {
+		bs_load_replay_md_batched(ctx);
+	} else {
+		bs_load_replay_md(ctx);
+	}
 }
 
 static int
@@ -5747,12 +6524,13 @@ bs_opts_copy(struct spdk_bs_opts *src, struct spdk_bs_opts *dst)
 	SET_FIELD(force_recover);
 	SET_FIELD(esnap_bs_dev_create);
 	SET_FIELD(esnap_ctx);
+	SET_FIELD(recovery_qd);
 
 	dst->opts_size = src->opts_size;
 
 	/* You should not remove this statement, but need to update the assert statement
 	 * if you add a new field, and also add a corresponding SET_FIELD statement */
-	SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_opts) == 88, "Incorrect size");
+	SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_opts) == 92, "Incorrect size");
 
 #undef FIELD_OK
 #undef SET_FIELD
