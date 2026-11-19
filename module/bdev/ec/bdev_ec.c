@@ -202,7 +202,8 @@ ec_cleanup_close_descriptor(struct ec_base_bdev_cleanup_ctx *ctx)
 	/* Under teardown the bdev's io_device is already gone and the locked
 	 * range dies with its channels; unquiescing would walk a dead device. */
 	if (ctx->quiesced && !ec->destructing) {
-		spdk_bdev_unquiesce(&ec->bdev, &ec_if, NULL, NULL);
+		spdk_bdev_unquiesce_range(&ec->bdev, &ec_if, 0,
+					  ctx->quiesced_blockcnt, NULL, NULL);
 	}
 
 	SPDK_NOTICELOG("EC bdev %s: async cleanup complete for slot %u\n",
@@ -378,6 +379,7 @@ ec_start_base_bdev_cleanup(struct ec_bdev *ec, uint32_t slot)
 	ctx->reset_ch = NULL;
 	ctx->quiesced = false;
 	ctx->active   = true;
+	ctx->quiesced_blockcnt = ec->bdev.blockcnt;
 
 	rc = spdk_bdev_quiesce(&ec->bdev, &ec_if, ec_cleanup_quiesce_cb, ctx);
 	if (rc != 0) {

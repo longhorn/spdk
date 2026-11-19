@@ -564,6 +564,12 @@ struct ec_base_bdev_cleanup_ctx {
 	struct spdk_io_channel *reset_ch;
 	bool                    quiesced;
 	bool                    active;
+	/*
+	 * Block count when the quiesce was requested. A resize may land while
+	 * the quiesce is queued, so the unquiesce must unlock this range, not
+	 * the current bdev.blockcnt.
+	 */
+	uint64_t                quiesced_blockcnt;
 };
 
 struct ec_bdev {

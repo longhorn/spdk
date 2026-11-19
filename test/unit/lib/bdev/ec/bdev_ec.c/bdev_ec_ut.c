@@ -143,19 +143,27 @@ spdk_bdev_quiesce(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
 	return 0;
 }
 
-static uint32_t g_ut_unquiesce_calls;
+/*
+ * Recording stand-in for the ranged unquiesce. Cleanup unlocks the range it
+ * quiesced, so a test can check the length against the block count at
+ * quiesce time. Reset g_ut_unquiesce in each test that reaches one.
+ */
+static struct {
+	uint32_t calls;
+	uint64_t offset;
+	uint64_t length;
+} g_ut_unquiesce;
 
 int
-spdk_bdev_unquiesce(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
-		    spdk_bdev_quiesce_cb cb_fn, void *cb_arg)
+spdk_bdev_unquiesce_range(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+			  uint64_t offset, uint64_t length,
+			  spdk_bdev_quiesce_cb cb_fn, void *cb_arg)
 {
-	g_ut_unquiesce_calls++;
+	g_ut_unquiesce.calls++;
+	g_ut_unquiesce.offset = offset;
+	g_ut_unquiesce.length = length;
 	return 0;
 }
-
-DEFINE_STUB(spdk_bdev_unquiesce_range, int, (struct spdk_bdev *bdev,
-		struct spdk_bdev_module *module, uint64_t offset, uint64_t length,
-		spdk_bdev_quiesce_cb cb_fn, void *cb_arg), 0);
 DEFINE_STUB(spdk_bdev_notify_blockcnt_change, int, (struct spdk_bdev *bdev, uint64_t size), 0);
 DEFINE_STUB(spdk_bdev_readv_blocks, int, (struct spdk_bdev_desc *desc,
 		struct spdk_io_channel *ch, struct iovec *iov, int iovcnt,
@@ -1476,7 +1484,7 @@ ut_alloc_cleanup_ec(struct spdk_bdev *bases)
 	memset(&g_ut_quiesce, 0, sizeof(g_ut_quiesce));
 	memset(&g_ut_channel_walk, 0, sizeof(g_ut_channel_walk));
 	g_ut_close_calls = 0;
-	g_ut_unquiesce_calls = 0;
+	memset(&g_ut_unquiesce, 0, sizeof(g_ut_unquiesce));
 	g_ut_destruct_done_calls = 0;
 	return ec;
 }
@@ -1537,7 +1545,7 @@ test_cleanup_defers_unregister(void)
 	 * descriptors, completes the destruct once and frees ec. */
 	g_ut_quiesce.cb[1](g_ut_quiesce.cb_arg[1], 0);
 	CU_ASSERT(g_ut_channel_walk.calls == 0);
-	CU_ASSERT(g_ut_unquiesce_calls == 0);
+	CU_ASSERT(g_ut_unquiesce.calls == 0);
 	CU_ASSERT(g_ut_close_calls == 6);
 	CU_ASSERT(g_ut_destruct_done_calls == 1);
 }
@@ -1562,7 +1570,7 @@ test_cleanup_under_teardown(void)
 	ec->destructing = true;
 	g_ut_quiesce.cb[0](g_ut_quiesce.cb_arg[0], 0);
 	CU_ASSERT(g_ut_channel_walk.calls == 0);
-	CU_ASSERT(g_ut_unquiesce_calls == 0);
+	CU_ASSERT(g_ut_unquiesce.calls == 0);
 	CU_ASSERT(!ec->cleanup[0].active);
 	CU_ASSERT(ec->descs[0] == NULL);
 	CU_ASSERT(g_ut_close_calls == 1);
@@ -1585,6 +1593,7 @@ test_cleanup_quiesce_failure(void)
 {
 	struct spdk_bdev bases[EC_MAX_BASE_BDEVS] = {};
 	struct ec_bdev  *ec = ut_alloc_cleanup_ec(bases);
+	uint64_t         quiesced_blockcnt;
 
 	/* The quiesce fails. The cleanup goes on without the range lock, so
 	 * there is nothing to unquiesce at the end. */
@@ -1593,14 +1602,22 @@ test_cleanup_quiesce_failure(void)
 	ut_finish_slot_cleanup(0, -EIO);
 	CU_ASSERT(!ec->cleanup[0].active);
 	CU_ASSERT(ec->descs[0] == NULL);
-	CU_ASSERT(g_ut_unquiesce_calls == 0);
+	CU_ASSERT(g_ut_unquiesce.calls == 0);
 
-	/* A quiesce that succeeded is undone once the descriptor is closed. */
+	/* A quiesce that succeeded is undone once the descriptor is closed.
+	 * The bdev grows while the quiesce is pending; the unquiesce must
+	 * unlock the range that was quiesced, not the current size. */
+	ec->bdev.blockcnt = g_base_bdev.blockcnt * ec->k;
+	quiesced_blockcnt = ec->bdev.blockcnt;
+	SPDK_CU_ASSERT_FATAL(quiesced_blockcnt > 0);
 	ec_slot_set_state(ec, 1, EC_BASE_STATE_FAILED);
 	ec_start_base_bdev_cleanup(ec, 1);
+	ec->bdev.blockcnt = quiesced_blockcnt * 2;
 	ut_finish_slot_cleanup(1, 0);
 	CU_ASSERT(ec->descs[1] == NULL);
-	CU_ASSERT(g_ut_unquiesce_calls == 1);
+	CU_ASSERT(g_ut_unquiesce.calls == 1);
+	CU_ASSERT(g_ut_unquiesce.offset == 0);
+	CU_ASSERT(g_ut_unquiesce.length == quiesced_blockcnt);
 
 	/* No delete was pending, so ec is still ours to free. */
 	CU_ASSERT(g_ut_destruct_done_calls == 0);
