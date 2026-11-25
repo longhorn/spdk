@@ -1514,6 +1514,66 @@ test_fail_base_bdev(void)
 }
 
 /*
+ * Slot failure through the RPC, end to end. Until the cleanup closes the
+ * old descriptor, replace is -EBUSY and cleanup_pending is true.
+ */
+static void
+test_slot_cleanup_async(void)
+{
+	struct ec_bdev ec;
+	int            rc;
+
+	ut_init_ec(&ec, 4, 2, 64, (1ull << 30) / UT_BLOCKLEN);
+	rc = ec_compute_geometry(&ec);
+	SPDK_CU_ASSERT_FATAL(rc == 0);
+	rc = ec_alloc_runtime_arrays(&ec);
+	SPDK_CU_ASSERT_FATAL(rc == 0);
+
+	ec.bdev.name = "ec_ut_cleanup";
+	TAILQ_INSERT_TAIL(&g_ec_bdev_list, &ec, link);
+
+	memset(&g_ut_quiesce, 0, sizeof(g_ut_quiesce));
+	memset(&g_ut_channel_walk, 0, sizeof(g_ut_channel_walk));
+
+	/* Fail the slot: the cleanup parks in its quiesce. */
+	rc = ec_bdev_fail_base_bdev("ec_ut_cleanup", 1);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(ec.base_states[1] == EC_BASE_STATE_FAILED);
+	SPDK_CU_ASSERT_FATAL(g_ut_quiesce.calls == 1);
+
+	/* Cleanup in flight: descriptor still open, replace must wait. */
+	CU_ASSERT(ec.descs[1] != NULL);
+	ut_render_base_bdevs(&ec);
+	CU_ASSERT(strstr(g_ut_json_buf, "\"cleanup_pending\":true") != NULL);
+	rc = ec_bdev_replace_base_bdev("ec_ut_cleanup", 1, "new_base", NULL, NULL);
+	CU_ASSERT(rc == -EBUSY);
+
+	/* The quiesce completes and the channel walk finishes: the chain
+	 * closes the descriptor. */
+	g_ut_quiesce.cb[0](g_ut_quiesce.cb_arg[0], 0);
+	SPDK_CU_ASSERT_FATAL(g_ut_channel_walk.calls == 1);
+	g_ut_channel_walk.cpl(NULL, 0);
+	CU_ASSERT(ec.descs[1] == NULL);
+	CU_ASSERT(!ec.cleanup[1].active);
+
+	ut_render_base_bdevs(&ec);
+	CU_ASSERT(strstr(g_ut_json_buf, "\"cleanup_pending\":false") != NULL);
+	CU_ASSERT(strstr(g_ut_json_buf, "\"cleanup_pending\":true") == NULL);
+
+	/*
+	 * Replace now passes the guard. spdk_bdev_open_ext is forced to
+	 * fail so it stops at the next step without a real new bdev.
+	 */
+	MOCK_SET(spdk_bdev_open_ext, -ENODEV);
+	rc = ec_bdev_replace_base_bdev("ec_ut_cleanup", 1, "new_base", NULL, NULL);
+	CU_ASSERT(rc == -ENODEV);
+	MOCK_CLEAR(spdk_bdev_open_ext);
+
+	TAILQ_REMOVE(&g_ec_bdev_list, &ec, link);
+	ec_free_runtime_arrays(&ec);
+}
+
+/*
  * Unit coverage: deferred dedicated-channel teardown.
  *
  * A persist write to a failing disk can sit outstanding on a WIB /
@@ -2578,6 +2638,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_replace_rejects_slot_cleanup_in_flight);
 	CU_ADD_TEST(suite, test_json_cleanup_pending);
 	CU_ADD_TEST(suite, test_fail_base_bdev);
+	CU_ADD_TEST(suite, test_slot_cleanup_async);
 
 	CU_ADD_TEST(suite, test_dedicated_channel_release);
 	CU_ADD_TEST(suite, test_dedicated_release_deferred_gate);
