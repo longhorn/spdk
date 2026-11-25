@@ -648,12 +648,7 @@ rpc_bdev_ec_get_rebuild_progress(struct spdk_jsonrpc_request *request,
 		goto cleanup;
 	}
 
-	{
-		uint64_t total_stripes = p.num_stripes * p.slots_to_rebuild;
-		percent = (total_stripes > 0)
-			? (uint32_t)((p.stripes_rebuilt * 100) / total_stripes)
-			: 100;
-	}
+	percent = ec_rebuild_percent(p.stripes_rebuilt, p.num_stripes, p.slots_to_rebuild);
 
 	w = spdk_jsonrpc_begin_result(request);
 	spdk_json_write_object_begin(w);

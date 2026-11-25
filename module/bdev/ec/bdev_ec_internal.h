@@ -1826,6 +1826,15 @@ struct ec_rebuild_progress {
 	uint32_t slots_to_rebuild;
 };
 
+/* Whole-percent rebuild progress; 100 when there is nothing to rebuild. */
+static inline uint32_t
+ec_rebuild_percent(uint64_t stripes_rebuilt, uint64_t num_stripes, uint32_t slots_to_rebuild)
+{
+	uint64_t total = num_stripes * slots_to_rebuild;
+
+	return total > 0 ? (uint32_t)((stripes_rebuilt * 100) / total) : 100;
+}
+
 /* Scrub progress snapshot; percent is derived at the RPC marshaller. */
 struct ec_scrub_progress {
 	uint32_t current_region;
