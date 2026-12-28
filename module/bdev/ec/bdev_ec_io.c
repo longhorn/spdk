@@ -324,24 +324,6 @@ ec_write_into_unmapped_bit_cleared(void *cb_arg, int rc)
 	}
 }
 
-/*
- * Map a child bdev to its slot by pointer compare against base_bdevs[].
- * Safe on completion threads (see the field's declaration). Returns
- * ec->n if the bdev is not an open base.
- */
-static uint32_t
-ec_slot_for_base_bdev(const struct ec_bdev *ec, const struct spdk_bdev *bdev)
-{
-	uint32_t i;
-
-	for (i = 0; i < ec->n; i++) {
-		if (__atomic_load_n(&ec->base_bdevs[i], __ATOMIC_ACQUIRE) == bdev) {
-			return i;
-		}
-	}
-	return ec->n;
-}
-
 static void
 ec_child_io_complete(struct spdk_bdev_io *child_io, bool success, void *cb_arg)
 {
