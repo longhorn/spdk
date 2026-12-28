@@ -1119,39 +1119,9 @@ lvol_get_buf_cb(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io, bool s
 }
 
 static void
-lvol_flush_unquiesce_cb(void *cb_arg, struct spdk_lvol *lvol, int lvolerrno)
+lvol_flush(struct spdk_lvol *lvol, struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
 {
-	struct spdk_bdev_io *bdev_io = cb_arg;
-
-	lvol_op_comp(bdev_io, 0);
-}
-
-static void
-lvol_flush_quiesce_cb(void *cb_arg, struct spdk_lvol *lvol, int lvolerrno)
-{
-	struct spdk_bdev_io *bdev_io = cb_arg;
-	int rt;
-
-	if (lvolerrno != 0) {
-		lvol_op_comp(bdev_io, lvolerrno);
-	}
-
-	rt = _vbdev_lvol_unquiesce(lvol, bdev_io, lvol_flush_unquiesce_cb, bdev_io);
-	if (rt != 0) {
-		lvol_op_comp(bdev_io, rt);
-	}
-}
-
-static void
-lvol_flush(struct spdk_bdev_io *bdev_io)
-{
-	struct spdk_lvol *lvol = bdev_io->bdev->ctxt;
-	int rt;
-
-	rt = _vbdev_lvol_quiesce(lvol, bdev_io, lvol_flush_quiesce_cb, bdev_io);
-	if (rt != 0) {
-		lvol_op_comp(bdev_io, rt);
-	}
+	spdk_blob_io_flush(lvol->blob, ch, lvol_op_comp, bdev_io);
 }
 
 static bool
@@ -1230,7 +1200,7 @@ vbdev_lvol_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_
 		lvol_write(lvol, lvol_ch->bs_channel, bdev_io);
 		break;
 	case SPDK_BDEV_IO_TYPE_FLUSH:
-		lvol_flush(bdev_io);
+		lvol_flush(lvol, lvol_ch->bs_channel, bdev_io);
 		break;
 	case SPDK_BDEV_IO_TYPE_RESET:
 		lvol_reset(bdev_io);
