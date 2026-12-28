@@ -309,8 +309,9 @@ bdev_aio_rw(enum spdk_bdev_io_type type, struct file_disk *fdisk,
 	}
 }
 
+#ifdef __FreeBSD__
 static void
-bdev_aio_flush(struct file_disk *fdisk, struct bdev_aio_task *aio_task)
+bdev_aio_flush(struct file_disk *fdisk, struct spdk_io_channel *ch, struct bdev_aio_task *aio_task)
 {
 	int rc = fsync(fdisk->fd);
 
@@ -320,6 +321,39 @@ bdev_aio_flush(struct file_disk *fdisk, struct bdev_aio_task *aio_task)
 		spdk_bdev_io_complete_aio_status(spdk_bdev_io_from_ctx(aio_task), -errno);
 	}
 }
+#else
+/* Submit the flush through the AIO context so the reactor does not block in fsync().
+ * The kernel runs the fsync on a workqueue and completes it like any other AIO request. */
+static void
+bdev_aio_flush(struct file_disk *fdisk, struct spdk_io_channel *ch, struct bdev_aio_task *aio_task)
+{
+	struct bdev_aio_io_channel *aio_ch = spdk_io_channel_get_ctx(ch);
+	struct iocb *iocb = &aio_task->iocb;
+	int rc;
+
+	io_prep_fsync(iocb, fdisk->fd);
+	if (aio_ch->group_ch->efd >= 0) {
+		io_set_eventfd(iocb, aio_ch->group_ch->efd);
+	}
+	iocb->data = aio_task;
+	/* A completed fsync reports res 0, which the poller compares against len. */
+	aio_task->len = 0;
+	aio_task->ch = aio_ch;
+
+	rc = io_submit(aio_ch->io_ctx, 1, &iocb);
+	if (spdk_unlikely(rc < 0)) {
+		if (rc == -EAGAIN) {
+			spdk_bdev_io_complete(spdk_bdev_io_from_ctx(aio_task), SPDK_BDEV_IO_STATUS_NOMEM);
+		} else {
+			spdk_bdev_io_complete_aio_status(spdk_bdev_io_from_ctx(aio_task), rc);
+			AIO_FDISK_ERRLOG(fdisk, "%s: io_submit returned %d\n", __func__, rc);
+		}
+		return;
+	}
+
+	aio_ch->io_inflight++;
+}
+#endif
 
 #ifndef __FreeBSD__
 static void
@@ -748,7 +782,7 @@ _bdev_aio_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
 		return 0;
 
 	case SPDK_BDEV_IO_TYPE_FLUSH:
-		bdev_aio_flush(fdisk, (struct bdev_aio_task *)bdev_io->driver_ctx);
+		bdev_aio_flush(fdisk, ch, (struct bdev_aio_task *)bdev_io->driver_ctx);
 		return 0;
 
 	case SPDK_BDEV_IO_TYPE_RESET:
