@@ -883,6 +883,9 @@ struct ec_bdev {
 						  * bdev_io failure (bitmap already
 						  * says unmapped, reads still
 						  * synthesise zeros) */
+	uint64_t flushes_submitted;              /* [shared] parent FLUSH submits (per request) */
+	uint64_t flushes_failed;                 /* [shared] parent FLUSH failed: a slot flush
+						  * failed or no slot was writable */
 	uint64_t unmapped_reads_synthesized;     /* [shared] reads short-circuited to zero
 						  * fill because the target stripe's
 						  * unmapped bit was set. Production
@@ -1019,6 +1022,12 @@ struct ec_bdev_io {
 
 	/* Linkage for the stripe-conflict wait queue (ec->stripe_waitq). */
 	TAILQ_ENTRY(ec_bdev_io) waitq_link;
+
+	/* FLUSH fan-out: the slots chosen at submit, and where to resume after
+	 * an -ENOMEM parked this request on the bdev layer's wait queue. */
+	uint64_t                       flush_mask;
+	uint32_t                       flush_next_slot;
+	struct spdk_bdev_io_wait_entry flush_wait;
 };
 
 /* =========================================================================
@@ -1170,6 +1179,24 @@ ec_slot_publish_base_bdev(struct ec_bdev *ec, uint32_t slot,
 			  struct spdk_bdev *bdev)
 {
 	__atomic_store_n(&ec->base_bdevs[slot], bdev, __ATOMIC_RELEASE);
+}
+
+/*
+ * Map a child bdev to its slot by pointer compare against base_bdevs[].
+ * Safe on completion threads (see the field's declaration). Returns
+ * ec->n if the bdev is not an open base.
+ */
+static inline uint32_t
+ec_slot_for_base_bdev(const struct ec_bdev *ec, const struct spdk_bdev *bdev)
+{
+	uint32_t i;
+
+	for (i = 0; i < ec->n; i++) {
+		if (__atomic_load_n(&ec->base_bdevs[i], __ATOMIC_ACQUIRE) == bdev) {
+			return i;
+		}
+	}
+	return ec->n;
 }
 
 /*

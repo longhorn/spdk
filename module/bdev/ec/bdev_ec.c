@@ -1859,6 +1859,7 @@ ec_io_type_supported(void *ctx, enum spdk_bdev_io_type type)
 	switch (type) {
 	case SPDK_BDEV_IO_TYPE_READ:
 	case SPDK_BDEV_IO_TYPE_WRITE:
+	case SPDK_BDEV_IO_TYPE_FLUSH:
 		return true;
 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
 		/*
@@ -2051,6 +2052,10 @@ ec_write_io_stats_json(struct spdk_json_write_ctx *w, const struct ec_bdev *ec)
 				     __atomic_load_n(&ec->unmaps_failed, __ATOMIC_RELAXED));
 	spdk_json_write_named_uint64(w, "unmap_fanout_misses",
 				     __atomic_load_n(&ec->unmap_fanout_misses, __ATOMIC_RELAXED));
+	spdk_json_write_named_uint64(w, "flushes_submitted",
+				     __atomic_load_n(&ec->flushes_submitted, __ATOMIC_RELAXED));
+	spdk_json_write_named_uint64(w, "flushes_failed",
+				     __atomic_load_n(&ec->flushes_failed, __ATOMIC_RELAXED));
 	spdk_json_write_named_uint64(w, "unmapped_reads_synthesized",
 				     __atomic_load_n(&ec->unmapped_reads_synthesized, __ATOMIC_RELAXED));
 	spdk_json_write_named_uint64(w, "writes_into_unmapped",
@@ -2147,15 +2152,157 @@ ec_write_config_json(struct spdk_bdev *bdev, struct spdk_json_write_ctx *w)
 	spdk_json_write_object_end(w);
 }
 
+static void
+ec_flush_child_complete(struct spdk_bdev_io *child, bool success, void *cb_arg)
+{
+	struct ec_bdev_io *ec_io = cb_arg;
+	struct ec_bdev    *ec    = ec_from_bdev_io(ec_io->bdev_io);
+
+	if (!success) {
+		uint32_t slot = ec_slot_for_base_bdev(ec, child->bdev);
+		uint64_t failures;
+
+		if (ec_slot_failure_should_log(ec, slot, &failures)) {
+			SPDK_ERRLOG("EC bdev %s: slot %u flush failed (%" PRIu64
+				    " failures on slot)\n", ec->bdev.name, slot, failures);
+		}
+		ec_io->status = SPDK_BDEV_IO_STATUS_FAILED;
+	}
+
+	spdk_bdev_free_io(child);
+
+	if (--ec_io->base_io_remaining > 0) {
+		return;
+	}
+
+	if (ec_io->status != SPDK_BDEV_IO_STATUS_SUCCESS) {
+		ec_counter_inc(&ec->flushes_failed);
+	}
+	spdk_bdev_io_complete(ec_io->bdev_io, ec_io->status);
+}
+
+static void ec_flush_submit_from(struct ec_bdev_io *ec_io, uint32_t first_slot);
+
+/* The bdev layer has an I/O object again: continue the fan-out where it parked. */
+static void
+ec_flush_resume(void *arg)
+{
+	struct ec_bdev_io *ec_io = arg;
+
+	ec_flush_submit_from(ec_io, ec_io->flush_next_slot);
+}
+
 /*
- * FLUSH has no payload at the EC layer: complete immediately with
- * SUCCESS. Returning 0 keeps the dispatch table's "non-zero rc =>
- * status mapping" invariant uniform across every entry.
+ * Submit the flush children for the slots in flush_mask, starting at
+ * first_slot. Runs once from ec_submit_flush and again from ec_flush_resume
+ * after an -ENOMEM. Completes the parent itself when no child is in flight.
+ */
+static void
+ec_flush_submit_from(struct ec_bdev_io *ec_io, uint32_t first_slot)
+{
+	struct ec_bdev         *ec = ec_from_bdev_io(ec_io->bdev_io);
+	struct spdk_bdev_desc  *desc;
+	struct spdk_io_channel *ch;
+	uint32_t                i;
+	int                     rc;
+
+	for (i = first_slot; i < ec->n; i++) {
+		uint64_t failures;
+
+		if (!(ec_io->flush_mask & (1ULL << i))) {
+			continue;
+		}
+		desc = ec->descs[i];
+		ch   = ec_io->ch->base_chans[i];
+		if (!ec_slot_is_writable(ec, i) || desc == NULL || ch == NULL) {
+			/* The slot left the writable set since we chose it, or its
+			 * channel on this thread is not open yet. A failed slot. */
+			rc = -ENODEV;
+		} else {
+			rc = spdk_bdev_flush_blocks(desc, ch, 0,
+						    spdk_bdev_desc_get_bdev(desc)->blockcnt,
+						    ec_flush_child_complete, ec_io);
+		}
+		if (rc == 0) {
+			continue;
+		}
+		if (rc == -ENOTSUP) {
+			/* No write cache below this slot: nothing to flush. */
+			ec_io->base_io_remaining--;
+			continue;
+		}
+		if (rc == -ENOMEM) {
+			/* Out of bdev_io objects on this channel. Park at this slot and
+			 * resume when the bdev layer has one. Children already in
+			 * flight keep running; the unsubmitted slots stay counted in
+			 * base_io_remaining, so no completion can finish the parent
+			 * early. Head of the queue, as raid1 does for its fan-outs. */
+			ec_io->flush_next_slot        = i;
+			ec_io->flush_wait.bdev        = spdk_bdev_desc_get_bdev(desc);
+			ec_io->flush_wait.cb_fn       = ec_flush_resume;
+			ec_io->flush_wait.cb_arg      = ec_io;
+			ec_io->flush_wait.dep_unblock = true;
+			if (spdk_bdev_queue_io_wait(ec_io->flush_wait.bdev, ch,
+						    &ec_io->flush_wait) == 0) {
+				return;
+			}
+			/* Could not park: count the slot as failed below. */
+		}
+		if (ec_slot_failure_should_log(ec, i, &failures)) {
+			SPDK_ERRLOG("EC bdev %s: slot %u flush submit failed (rc=%d %s) "
+				    "(%" PRIu64 " failures on slot)\n",
+				    ec->bdev.name, i, rc, spdk_strerror(-rc), failures);
+		}
+		ec_io->status = SPDK_BDEV_IO_STATUS_FAILED;
+		ec_io->base_io_remaining--;
+	}
+
+	if (ec_io->base_io_remaining == 0) {
+		/* No child in flight, so no callback will complete the parent. */
+		if (ec_io->status != SPDK_BDEV_IO_STATUS_SUCCESS) {
+			ec_counter_inc(&ec->flushes_failed);
+		}
+		spdk_bdev_io_complete(ec_io->bdev_io, ec_io->status);
+	}
+}
+
+/*
+ * FLUSH sends a flush to every writable slot and succeeds only if all of
+ * them do. A slot that fails may still hold acknowledged data in its
+ * disk cache, so the FLUSH cannot report success.
+ *
+ * No hop to the home thread is needed. A write is acknowledged only
+ * after its WIB and bitmap updates have been written to the disks, so
+ * EC itself holds nothing that a flush would have to write out first.
  */
 static int
-ec_submit_noop_success(struct ec_bdev_io *ec_io)
+ec_submit_flush(struct ec_bdev_io *ec_io)
 {
-	spdk_bdev_io_complete(ec_io->bdev_io, SPDK_BDEV_IO_STATUS_SUCCESS);
+	struct ec_bdev *ec = ec_from_bdev_io(ec_io->bdev_io);
+	uint32_t        i, writable = 0;
+
+	ec_counter_inc(&ec->flushes_submitted);
+
+	/* Decide the fan-out set once. Slot state is owned by the home thread and
+	 * may change under us; using the same set for the count and the submits
+	 * keeps base_io_remaining equal to the children we account for. */
+	ec_io->flush_mask = 0;
+	for (i = 0; i < ec->n; i++) {
+		if (ec_slot_is_writable(ec, i)) {
+			ec_io->flush_mask |= 1ULL << i;
+			writable++;
+		}
+	}
+	if (writable == 0) {
+		SPDK_ERRLOG("EC bdev %s: FLUSH fan-out: no writable slots\n", ec->bdev.name);
+		ec_counter_inc(&ec->flushes_failed);
+		spdk_bdev_io_complete(ec_io->bdev_io, SPDK_BDEV_IO_STATUS_FAILED);
+		return 0;
+	}
+
+	ec_io->base_io_remaining = writable;
+	ec_io->status = SPDK_BDEV_IO_STATUS_SUCCESS;
+	ec_flush_submit_from(ec_io, 0);
 	return 0;
 }
 
@@ -2218,7 +2365,7 @@ static const ec_io_submit_fn g_ec_submit_dispatch[] = {
 	[SPDK_BDEV_IO_TYPE_WRITE_ZEROES] = ec_submit_reject_write_zeroes,
 	[SPDK_BDEV_IO_TYPE_UNMAP]        = ec_submit_unmap,
 	[SPDK_BDEV_IO_TYPE_RESET]        = ec_submit_reset,
-	[SPDK_BDEV_IO_TYPE_FLUSH]        = ec_submit_noop_success,
+	[SPDK_BDEV_IO_TYPE_FLUSH]        = ec_submit_flush,
 };
 
 static void

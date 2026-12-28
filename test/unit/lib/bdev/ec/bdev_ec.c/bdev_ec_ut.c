@@ -58,6 +58,55 @@ DEFINE_STUB(spdk_bdev_get_io_channel, struct spdk_io_channel *,
 	    (struct spdk_bdev_desc *desc), NULL);
 DEFINE_STUB(spdk_bdev_reset, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
 				   spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
+
+/*
+ * Recording stand-in for the base bdev flush. Each call takes the next
+ * slot of g_ut_flush: a non-zero rc there fails the submit, otherwise the
+ * callback is kept so the test can complete the child later.
+ */
+static struct {
+	uint32_t                   calls;
+	int                        rc[EC_MAX_BASE_BDEVS];
+	spdk_bdev_io_completion_cb cb[EC_MAX_BASE_BDEVS];
+	void                      *cb_arg[EC_MAX_BASE_BDEVS];
+	struct spdk_bdev_io        child[EC_MAX_BASE_BDEVS];
+} g_ut_flush;
+
+int
+spdk_bdev_flush_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+		       uint64_t offset_blocks, uint64_t num_blocks,
+		       spdk_bdev_io_completion_cb cb, void *cb_arg)
+{
+	uint32_t i = g_ut_flush.calls++;
+
+	SPDK_CU_ASSERT_FATAL(i < EC_MAX_BASE_BDEVS);
+	CU_ASSERT(offset_blocks == 0);
+	CU_ASSERT(num_blocks == g_base_bdev.blockcnt);
+
+	if (g_ut_flush.rc[i] != 0) {
+		return g_ut_flush.rc[i];
+	}
+	g_ut_flush.cb[i] = cb;
+	g_ut_flush.cb_arg[i] = cb_arg;
+	g_ut_flush.child[i].bdev = (struct spdk_bdev *)desc;
+	return 0;
+}
+
+/* Recording stand-in for the bdev layer's io-wait queue. */
+static struct spdk_bdev_io_wait_entry *g_ut_io_wait_entry;
+static int                             g_ut_io_wait_rc;
+
+int
+spdk_bdev_queue_io_wait(struct spdk_bdev *bdev, struct spdk_io_channel *ch,
+			struct spdk_bdev_io_wait_entry *entry)
+{
+	CU_ASSERT(entry->bdev == bdev);
+	if (g_ut_io_wait_rc != 0) {
+		return g_ut_io_wait_rc;
+	}
+	g_ut_io_wait_entry = entry;
+	return 0;
+}
 DEFINE_STUB(spdk_bdev_quiesce, int, (struct spdk_bdev *bdev, struct spdk_bdev_module *module,
 				     spdk_bdev_quiesce_cb cb_fn, void *cb_arg), 0);
 DEFINE_STUB(spdk_bdev_unquiesce, int, (struct spdk_bdev *bdev, struct spdk_bdev_module *module,
@@ -78,8 +127,16 @@ DEFINE_STUB(spdk_bdev_write, int, (struct spdk_bdev_desc *desc, struct spdk_io_c
 				   void *buf, uint64_t offset, uint64_t nbytes,
 				   spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
 DEFINE_STUB_V(spdk_bdev_free_io, (struct spdk_bdev_io *bdev_io));
-DEFINE_STUB_V(spdk_bdev_io_complete, (struct spdk_bdev_io *bdev_io,
-				      enum spdk_bdev_io_status status));
+
+static uint32_t                 g_ut_io_completions;
+static enum spdk_bdev_io_status g_ut_io_status;
+
+void
+spdk_bdev_io_complete(struct spdk_bdev_io *bdev_io, enum spdk_bdev_io_status status)
+{
+	g_ut_io_completions++;
+	g_ut_io_status = status;
+}
 DEFINE_STUB(spdk_bdev_wait_for_examine, int, (spdk_bdev_wait_for_examine_cb cb_fn, void *cb_arg),
 	    0);
 
@@ -1758,6 +1815,236 @@ test_slot_failure_log_gate(void)
 	CU_ASSERT(failures == 1);
 }
 
+/* Build a 4+2 EC bdev and one FLUSH bdev_io on a channel with a dummy
+ * base channel per slot. Resets the recording stubs. */
+static void
+ut_flush_begin(struct ec_bdev *ec, struct ec_io_channel *ch,
+	       struct spdk_bdev_io **bdev_io_out, struct ec_bdev_io **ec_io_out)
+{
+	struct spdk_bdev_io *bdev_io;
+	struct ec_bdev_io   *ec_io;
+	uint32_t             i;
+
+	ut_init_ec(ec, 4, 2, 64, (1ull << 30) / UT_BLOCKLEN);
+	ec->bdev.ctxt = ec;
+
+	memset(&g_ut_flush, 0, sizeof(g_ut_flush));
+	g_ut_io_completions = 0;
+	g_ut_io_wait_entry = NULL;
+	g_ut_io_wait_rc = 0;
+
+	memset(ch, 0, sizeof(*ch));
+	for (i = 0; i < ec->n; i++) {
+		ch->base_chans[i] = (struct spdk_io_channel *)(uintptr_t)(i + 1);
+	}
+
+	bdev_io = calloc(1, sizeof(*bdev_io) + sizeof(*ec_io));
+	SPDK_CU_ASSERT_FATAL(bdev_io != NULL);
+	bdev_io->bdev = &ec->bdev;
+	ec_io = (struct ec_bdev_io *)bdev_io->driver_ctx;
+	ec_io->bdev_io = bdev_io;
+	ec_io->ch = ch;
+
+	*bdev_io_out = bdev_io;
+	*ec_io_out = ec_io;
+}
+
+/* Complete every child submitted so far, each exactly once; the one at
+ * failing_index fails. A child completed here is forgotten, so a later
+ * call after a resume completes only the newly submitted children. */
+static void
+ut_flush_complete_children(uint32_t failing_index)
+{
+	uint32_t i;
+
+	for (i = 0; i < g_ut_flush.calls; i++) {
+		spdk_bdev_io_completion_cb cb = g_ut_flush.cb[i];
+
+		if (cb == NULL) {
+			continue;
+		}
+		g_ut_flush.cb[i] = NULL;
+		cb(&g_ut_flush.child[i], i != failing_index, g_ut_flush.cb_arg[i]);
+	}
+}
+
+static void
+test_flush_fanout(void)
+{
+	struct ec_bdev       ec;
+	struct ec_io_channel ch;
+	struct spdk_bdev_io *bdev_io;
+	struct ec_bdev_io   *ec_io;
+	uint32_t             i;
+	int                  rc;
+
+	/* 1. Every slot flushes and succeeds: one SUCCESS completion. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_ut_flush.calls == ec.n);
+	CU_ASSERT(g_ut_io_completions == 0);
+	ut_flush_complete_children(UINT32_MAX);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(ec.flushes_submitted == 1);
+	CU_ASSERT(ec.flushes_failed == 0);
+	free(bdev_io);
+
+	/* 2. One child fails after submit: one FAILED completion. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	ut_flush_complete_children(2);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(ec.flushes_failed == 1);
+	free(bdev_io);
+
+	/* 3. One submit fails with -EIO, the others complete: FAILED, one completion. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	g_ut_flush.rc[1] = -EIO;
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_ut_flush.calls == ec.n);
+	CU_ASSERT(g_ut_io_completions == 0);
+	ut_flush_complete_children(UINT32_MAX);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(ec.flushes_failed == 1);
+	free(bdev_io);
+
+	/* 4. -ENOMEM on the first slot: park with nothing submitted, resume
+	 * submits every slot, one SUCCESS completion. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	g_ut_flush.rc[0] = -ENOMEM;
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_ut_flush.calls == 1);
+	CU_ASSERT(g_ut_io_completions == 0);
+	SPDK_CU_ASSERT_FATAL(g_ut_io_wait_entry != NULL);
+	CU_ASSERT(g_ut_io_wait_entry->dep_unblock == true);
+	g_ut_io_wait_entry->cb_fn(g_ut_io_wait_entry->cb_arg);
+	CU_ASSERT(g_ut_flush.calls == ec.n + 1);
+	ut_flush_complete_children(UINT32_MAX);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(ec.flushes_failed == 0);
+	free(bdev_io);
+
+	/* 5. -ENOMEM with a child already in flight: park, the child keeps
+	 * running, resume submits the rest, one SUCCESS completion. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	g_ut_flush.rc[1] = -ENOMEM;
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_ut_flush.calls == 2);
+	SPDK_CU_ASSERT_FATAL(g_ut_io_wait_entry != NULL);
+	ut_flush_complete_children(UINT32_MAX);
+	CU_ASSERT(g_ut_io_completions == 0);
+	g_ut_io_wait_entry->cb_fn(g_ut_io_wait_entry->cb_arg);
+	CU_ASSERT(g_ut_flush.calls == ec.n + 1);
+	ut_flush_complete_children(UINT32_MAX);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(ec.flushes_failed == 0);
+	free(bdev_io);
+
+	/* 6. Every slot reports -ENOTSUP: nothing to flush, SUCCESS completed inline. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	for (i = 0; i < ec.n; i++) {
+		g_ut_flush.rc[i] = -ENOTSUP;
+	}
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(ec.flushes_failed == 0);
+	free(bdev_io);
+
+	/* 7. No writable slot: nothing submitted, FAILED completed inline. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	for (i = 0; i < ec.n; i++) {
+		ec.base_states[i] = EC_BASE_STATE_FAILED;
+	}
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_ut_flush.calls == 0);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(ec.flushes_failed == 1);
+	free(bdev_io);
+
+	/* 8. Every submit fails: FAILED completed inline, exactly once. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	for (i = 0; i < ec.n; i++) {
+		g_ut_flush.rc[i] = -EIO;
+	}
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_ut_flush.calls == ec.n);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(ec.flushes_failed == 1);
+	free(bdev_io);
+
+	/* 9. A slot's channel is not open on this thread: that slot fails, the
+	 * others complete, the parent is FAILED exactly once. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	ch.base_chans[3] = NULL;
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_ut_flush.calls == ec.n - 1);
+	ut_flush_complete_children(UINT32_MAX);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(ec.flushes_failed == 1);
+	free(bdev_io);
+
+	/* 10. A slot's descriptor is gone: same outcome. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	ec.descs[3] = NULL;
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_ut_flush.calls == ec.n - 1);
+	ut_flush_complete_children(UINT32_MAX);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(ec.flushes_failed == 1);
+	free(bdev_io);
+
+	/* 11. A slot fails while the flush is parked: resume skips it and the
+	 * parent is FAILED exactly once. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	g_ut_flush.rc[1] = -ENOMEM;
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	SPDK_CU_ASSERT_FATAL(g_ut_io_wait_entry != NULL);
+	ec_slot_set_state(&ec, 3, EC_BASE_STATE_FAILED);
+	g_ut_io_wait_entry->cb_fn(g_ut_io_wait_entry->cb_arg);
+	CU_ASSERT(g_ut_flush.calls == ec.n);
+	ut_flush_complete_children(UINT32_MAX);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(ec.flushes_failed == 1);
+	free(bdev_io);
+
+	/* 12. The wait queue refuses the entry: the slot counts as failed and the
+	 * rest still complete, one FAILED completion. */
+	ut_flush_begin(&ec, &ch, &bdev_io, &ec_io);
+	g_ut_flush.rc[1] = -ENOMEM;
+	g_ut_io_wait_rc = -EINVAL;
+	rc = ec_submit_flush(ec_io);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_ut_io_wait_entry == NULL);
+	CU_ASSERT(g_ut_flush.calls == ec.n);
+	ut_flush_complete_children(UINT32_MAX);
+	CU_ASSERT(g_ut_io_completions == 1);
+	CU_ASSERT(g_ut_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(ec.flushes_failed == 1);
+	free(bdev_io);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1804,6 +2091,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_rebuild_counts_crash_dirty_stripes);
 	CU_ADD_TEST(suite, test_mark_failed_write_defers_rmw);
 	CU_ADD_TEST(suite, test_slot_failure_log_gate);
+	CU_ADD_TEST(suite, test_flush_fanout);
 
 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
 	CU_cleanup_registry();
