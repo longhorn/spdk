@@ -120,20 +120,12 @@ lvol_alloc(struct spdk_lvol_store *lvs, const char *name, bool thin_provision,
 
 	TAILQ_INSERT_TAIL(&lvs->pending_lvols, lvol, link);
 
-	spdk_spin_init(&lvol->spinlock);
-	TAILQ_INIT(&lvol->freezed_ranges);
-	TAILQ_INIT(&lvol->pending_freezed_ranges);
-
 	return lvol;
 }
 
 static void
 lvol_free(struct spdk_lvol *lvol)
 {
-	if (lvol != NULL) {
-		spdk_spin_destroy(&lvol->spinlock);
-	}
-
 	free(lvol);
 }
 
@@ -346,10 +338,6 @@ load_next_lvol(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
 	if (rc == 0 && value_len <= SPDK_CREATION_TIME_MAX) {
 		snprintf(lvol->creation_time, sizeof(lvol->creation_time), "%s", attr);
 	}
-
-	spdk_spin_init(&lvol->spinlock);
-	TAILQ_INIT(&lvol->freezed_ranges);
-	TAILQ_INIT(&lvol->pending_freezed_ranges);
 
 	TAILQ_INSERT_TAIL(&lvs->lvols, lvol, link);
 
