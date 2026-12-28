@@ -15,9 +15,18 @@ static void ut_put_io_channel(struct spdk_io_channel *ch);
 DEFINE_STUB(spdk_bdev_io_type_supported, bool, (struct spdk_bdev *bdev,
 		enum spdk_bdev_io_type io_type), false);
 DEFINE_STUB_V(spdk_bdev_free_io, (struct spdk_bdev_io *g_bdev_io));
-DEFINE_STUB(spdk_bdev_queue_io_wait, int,
-	    (struct spdk_bdev *bdev, struct spdk_io_channel *ch,
-	     struct spdk_bdev_io_wait_entry *entry), 0);
+
+/* Recording stand-in for the bdev layer's io-wait queue. */
+static struct spdk_bdev_io_wait_entry *g_io_wait_entry;
+
+int
+spdk_bdev_queue_io_wait(struct spdk_bdev *bdev, struct spdk_io_channel *ch,
+			struct spdk_bdev_io_wait_entry *entry)
+{
+	CU_ASSERT(entry->bdev == bdev);
+	g_io_wait_entry = entry;
+	return 0;
+}
 DEFINE_STUB(spdk_bdev_read_blocks, int,
 	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, void *buf,
 	     uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
@@ -45,6 +54,35 @@ DEFINE_STUB(spdk_bdev_writev_blocks_ext, int,
 DEFINE_STUB(spdk_bdev_write_zeroes_blocks, int,
 	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, uint64_t offset_blocks,
 	     uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
+
+/* Recording stand-in for the base bdev flush: keeps the arguments and the
+ * callback so a test can check the range and complete the child itself. */
+static struct {
+	uint32_t                   calls;
+	int                        rc;
+	struct spdk_bdev_desc     *desc;
+	uint64_t                   offset_blocks;
+	uint64_t                   num_blocks;
+	spdk_bdev_io_completion_cb cb;
+	void                      *cb_arg;
+} g_flush;
+
+int
+spdk_bdev_flush_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+		       uint64_t offset_blocks, uint64_t num_blocks,
+		       spdk_bdev_io_completion_cb cb, void *cb_arg)
+{
+	g_flush.calls++;
+	g_flush.desc = desc;
+	g_flush.offset_blocks = offset_blocks;
+	g_flush.num_blocks = num_blocks;
+	if (g_flush.rc != 0) {
+		return g_flush.rc;
+	}
+	g_flush.cb = cb;
+	g_flush.cb_arg = cb_arg;
+	return 0;
+}
 DEFINE_STUB(spdk_bdev_unmap_blocks, int,
 	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, uint64_t offset_blocks,
 	     uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
@@ -197,6 +235,93 @@ init_bdev(struct spdk_bdev *bdev, const char *name, uint64_t num_blocks)
 	memset(bdev, 0, sizeof(*bdev));
 	snprintf(bdev->name, sizeof(bdev->name), "%s", name);
 	bdev->blockcnt = num_blocks;
+}
+
+static uint32_t g_flush_cpl_count;
+static int      g_flush_cpl_errno;
+
+static void
+flush_cpl(struct spdk_io_channel *channel, void *cb_arg, int bserrno)
+{
+	g_flush_cpl_count++;
+	g_flush_cpl_errno = bserrno;
+}
+
+static void
+flush_reset(void)
+{
+	memset(&g_flush, 0, sizeof(g_flush));
+	g_io_wait_entry = NULL;
+	g_flush_cpl_count = 0;
+	g_flush_cpl_errno = 0;
+}
+
+static void
+flush_forwarding(void)
+{
+	struct spdk_bdev bdev;
+	struct spdk_bs_dev *bs_dev = NULL;
+	struct blob_bdev *blob_bdev;
+	struct spdk_bs_dev_cb_args cb_args = { .cb_fn = flush_cpl };
+	int rc;
+
+	init_bdev(&bdev, "bdev0", 16);
+	g_bdev = &bdev;
+	rc = spdk_bdev_create_bs_dev_ext("bdev0", NULL, NULL, &bs_dev);
+	CU_ASSERT(rc == 0);
+	SPDK_CU_ASSERT_FATAL(bs_dev != NULL);
+	blob_bdev = (struct blob_bdev *)bs_dev;
+
+	/* 1. The base bdev has no FLUSH support: success at once, nothing forwarded. */
+	flush_reset();
+	MOCK_SET(spdk_bdev_io_type_supported, false);
+	bs_dev->flush(bs_dev, NULL, &cb_args);
+	CU_ASSERT(g_flush.calls == 0);
+	CU_ASSERT(g_flush_cpl_count == 1);
+	CU_ASSERT(g_flush_cpl_errno == 0);
+
+	/* 2. Supported: the whole device on the adapter's descriptor; success propagates. */
+	flush_reset();
+	MOCK_SET(spdk_bdev_io_type_supported, true);
+	bs_dev->flush(bs_dev, NULL, &cb_args);
+	CU_ASSERT(g_flush.calls == 1);
+	CU_ASSERT(g_flush.desc == blob_bdev->desc);
+	CU_ASSERT(g_flush.offset_blocks == 0);
+	CU_ASSERT(g_flush.num_blocks == 16);
+	CU_ASSERT(g_flush_cpl_count == 0);
+	g_flush.cb(NULL, true, g_flush.cb_arg);
+	CU_ASSERT(g_flush_cpl_count == 1);
+	CU_ASSERT(g_flush_cpl_errno == 0);
+
+	/* 3. The base flush fails: the failure reaches the blobstore callback. */
+	flush_reset();
+	bs_dev->flush(bs_dev, NULL, &cb_args);
+	CU_ASSERT(g_flush.calls == 1);
+	g_flush.cb(NULL, false, g_flush.cb_arg);
+	CU_ASSERT(g_flush_cpl_count == 1);
+	CU_ASSERT(g_flush_cpl_errno == -EIO);
+
+	/* 4. -ENOMEM: a wait entry is queued for the base bdev; its callback
+	 * resubmits the flush, and the completion then reaches the blobstore. */
+	flush_reset();
+	g_flush.rc = -ENOMEM;
+	bs_dev->flush(bs_dev, NULL, &cb_args);
+	CU_ASSERT(g_flush.calls == 1);
+	SPDK_CU_ASSERT_FATAL(g_io_wait_entry != NULL);
+	CU_ASSERT(g_io_wait_entry->bdev == &bdev);
+	CU_ASSERT(g_flush_cpl_count == 0);
+	g_flush.rc = 0;
+	g_io_wait_entry->cb_fn(g_io_wait_entry->cb_arg);
+	CU_ASSERT(g_flush.calls == 2);
+	CU_ASSERT(g_flush.num_blocks == 16);
+	g_flush.cb(NULL, true, g_flush.cb_arg);
+	CU_ASSERT(g_flush_cpl_count == 1);
+	CU_ASSERT(g_flush_cpl_errno == 0);
+
+	MOCK_CLEAR(spdk_bdev_io_type_supported);
+	bs_dev->destroy(bs_dev);
+	CU_ASSERT(bdev.open_cnt == 0);
+	g_bdev = NULL;
 }
 
 static void
@@ -560,6 +685,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, deferred_destroy_refs);
 	CU_ADD_TEST(suite, deferred_destroy_channels);
 	CU_ADD_TEST(suite, deferred_destroy_threads);
+	CU_ADD_TEST(suite, flush_forwarding);
 
 	allocate_threads(2);
 	set_thread(0);
