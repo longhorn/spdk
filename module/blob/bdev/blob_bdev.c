@@ -264,6 +264,29 @@ bdev_blob_unmap(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, uint64
 }
 
 static void
+bdev_blob_flush(struct spdk_bs_dev *dev, struct spdk_io_channel *channel,
+		struct spdk_bs_dev_cb_args *cb_args)
+{
+	struct blob_bdev *blob_bdev = (struct blob_bdev *)dev;
+	int rc;
+
+	if (!spdk_bdev_io_type_supported(blob_bdev->bdev, SPDK_BDEV_IO_TYPE_FLUSH)) {
+		/* The base bdev has no cache to flush. */
+		cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, 0);
+		return;
+	}
+
+	rc = spdk_bdev_flush_blocks(__get_desc(dev), channel, 0, dev->blockcnt,
+				    bdev_blob_io_complete, cb_args);
+	if (rc == -ENOMEM) {
+		bdev_blob_queue_io(dev, channel, NULL, 0, 0, 0, 0,
+				   SPDK_BDEV_IO_TYPE_FLUSH, cb_args, NULL);
+	} else if (rc != 0) {
+		cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, rc);
+	}
+}
+
+static void
 bdev_blob_copy(struct spdk_bs_dev *dev, struct spdk_io_channel *channel,
 	       uint64_t dst_lba, uint64_t src_lba, uint64_t lba_count,
 	       struct spdk_bs_dev_cb_args *cb_args)
@@ -322,6 +345,9 @@ bdev_blob_resubmit(void *arg)
 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
 		bdev_blob_write_zeroes(ctx->dev, ctx->channel,
 				       ctx->lba, ctx->lba_count, ctx->cb_args);
+		break;
+	case SPDK_BDEV_IO_TYPE_FLUSH:
+		bdev_blob_flush(ctx->dev, ctx->channel, ctx->cb_args);
 		break;
 	case SPDK_BDEV_IO_TYPE_COPY:
 		bdev_blob_copy(ctx->dev, ctx->channel,
@@ -506,6 +532,7 @@ blob_bdev_init(struct blob_bdev *b, struct spdk_bdev_desc *desc)
 	b->bs_dev.writev_ext = bdev_blob_writev_ext;
 	b->bs_dev.write_zeroes = bdev_blob_write_zeroes;
 	b->bs_dev.unmap = bdev_blob_unmap;
+	b->bs_dev.flush = bdev_blob_flush;
 	if (spdk_bdev_io_type_supported(bdev, SPDK_BDEV_IO_TYPE_COPY)) {
 		b->bs_dev.copy = bdev_blob_copy;
 	}
