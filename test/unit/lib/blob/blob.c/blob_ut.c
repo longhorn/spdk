@@ -1589,6 +1589,34 @@ blob_read(void)
 }
 
 static void
+blob_flush(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_blob *blob = g_blob;
+	struct spdk_io_channel *channel;
+
+	channel = spdk_bs_alloc_io_channel(bs);
+	CU_ASSERT(channel != NULL);
+
+	/* The flush reaches the device and succeeds. */
+	dev_reset_power_failure_event();
+	g_power_failure_thresholds.flush_threshold = 2;
+	spdk_blob_io_flush(blob, channel, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(g_power_failure_counters.flush_counter == 1);
+
+	/* A device flush failure reaches the caller. */
+	spdk_blob_io_flush(blob, channel, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	dev_reset_power_failure_event();
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+}
+
+static void
 blob_rw_verify(void)
 {
 	struct spdk_blob_store *bs = g_bs;
@@ -14959,6 +14987,7 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite_bs, channel_ops);
 		CU_ADD_TEST(suite_bs, blob_super);
 		CU_ADD_TEST(suite_blob, blob_write);
+		CU_ADD_TEST(suite_blob, blob_flush);
 		CU_ADD_TEST(suite_blob, blob_read);
 		CU_ADD_TEST(suite_blob, blob_rw_verify);
 		CU_ADD_TEST(suite_bs, blob_rw_verify_iov);

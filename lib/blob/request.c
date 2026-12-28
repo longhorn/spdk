@@ -320,6 +320,20 @@ bs_sequence_write_zeroes_dev(spdk_bs_sequence_t *seq,
 }
 
 void
+bs_sequence_flush_dev(spdk_bs_sequence_t *seq, spdk_bs_sequence_cpl cb_fn, void *cb_arg)
+{
+	struct spdk_bs_request_set *set = (struct spdk_bs_request_set *)seq;
+	struct spdk_bs_channel *channel = set->channel;
+
+	SPDK_DEBUGLOG(blob_rw, "flushing\n");
+
+	set->u.sequence.cb_fn = cb_fn;
+	set->u.sequence.cb_arg = cb_arg;
+
+	channel->dev->flush(channel->dev, channel->dev_channel, &set->cb_args);
+}
+
+void
 bs_sequence_copy_dev(spdk_bs_sequence_t *seq, uint64_t dst_lba, uint64_t src_lba,
 		     uint64_t lba_count, spdk_bs_sequence_cpl cb_fn, void *cb_arg)
 {

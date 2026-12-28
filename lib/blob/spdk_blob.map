@@ -67,6 +67,7 @@
 	spdk_blob_io_writev_ext;
 	spdk_blob_io_unmap;
 	spdk_blob_io_write_zeroes;
+	spdk_blob_io_flush;
 	spdk_bs_iter_first;
 	spdk_bs_iter_next;
 	spdk_blob_set_xattr;
