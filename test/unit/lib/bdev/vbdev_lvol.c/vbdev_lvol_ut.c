@@ -759,6 +759,21 @@ spdk_blob_io_write_zeroes(struct spdk_blob *blob, struct spdk_io_channel *channe
 	cb_fn(cb_arg, 0);
 }
 
+/* The flush stub keeps the callback so a test can complete the flush
+ * itself, after checking that the request stayed pending. */
+static spdk_blob_op_complete g_blob_flush_cb;
+static void *g_blob_flush_cb_arg;
+
+void
+spdk_blob_io_flush(struct spdk_blob *blob, struct spdk_io_channel *channel,
+		   spdk_blob_op_complete cb_fn, void *cb_arg)
+{
+	CU_ASSERT(blob == NULL);
+	CU_ASSERT(channel == g_bs_ch);
+	g_blob_flush_cb = cb_fn;
+	g_blob_flush_cb_arg = cb_arg;
+}
+
 void
 spdk_blob_io_writev(struct spdk_blob *blob, struct spdk_io_channel *channel,
 		    struct iovec *iov, int iovcnt, uint64_t offset, uint64_t length,
@@ -2066,11 +2081,33 @@ ut_lvol_flush(void)
 	io->bdev = bdev;
 	io->bdev->ctxt = lvol;
 
-	/* Flushing */
+	/* A flush stays pending until the blobstore completes it, then succeeds. */
 	io->type = SPDK_BDEV_IO_TYPE_FLUSH;
+	g_blob_flush_cb = NULL;
 	vbdev_lvol_submit_request(io_ch, io);
 	poll_threads();
-	CU_ASSERT(io->internal.status = SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(io->internal.status == SPDK_BDEV_IO_STATUS_PENDING);
+	SPDK_CU_ASSERT_FATAL(g_blob_flush_cb != NULL);
+	g_blob_flush_cb(g_blob_flush_cb_arg, 0);
+	CU_ASSERT(io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
+
+	/* A device error fails the flush. */
+	io->internal.status = SPDK_BDEV_IO_STATUS_PENDING;
+	g_blob_flush_cb = NULL;
+	vbdev_lvol_submit_request(io_ch, io);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_blob_flush_cb != NULL);
+	g_blob_flush_cb(g_blob_flush_cb_arg, -EIO);
+	CU_ASSERT(io->internal.status == SPDK_BDEV_IO_STATUS_FAILED);
+
+	/* Out of memory in the blobstore asks the bdev layer to retry. */
+	io->internal.status = SPDK_BDEV_IO_STATUS_PENDING;
+	g_blob_flush_cb = NULL;
+	vbdev_lvol_submit_request(io_ch, io);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_blob_flush_cb != NULL);
+	g_blob_flush_cb(g_blob_flush_cb_arg, -ENOMEM);
+	CU_ASSERT(io->internal.status == SPDK_BDEV_IO_STATUS_NOMEM);
 
 	/* Release bdev io */
 	free(io);
