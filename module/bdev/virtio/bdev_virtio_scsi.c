@@ -534,6 +534,22 @@ bdev_virtio_rw(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
 	bdev_virtio_send_io(ch, bdev_io);
 }
 
+/* Flush the whole device instead of the requested range. A flush is allowed to
+ * cover more than was asked for. The SCSI disk standard defines a start block
+ * of 0 with a block count of 0 as "all blocks", so the zeroed command needs
+ * only the opcode. This also avoids the two-byte count field of the 10-byte
+ * command, which is too small for a large range. */
+static void
+bdev_virtio_flush(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
+{
+	struct virtio_scsi_io_ctx *io_ctx = bdev_virtio_init_io_vreq(ch, bdev_io);
+	struct virtio_scsi_cmd_req *req = &io_ctx->req;
+
+	req->cdb[0] = SPDK_SBC_SYNCHRONIZE_CACHE_10;
+
+	bdev_virtio_send_io(ch, bdev_io);
+}
+
 static void
 bdev_virtio_reset(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
 {
@@ -650,6 +666,8 @@ _bdev_virtio_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bde
 		return 0;
 	}
 	case SPDK_BDEV_IO_TYPE_FLUSH:
+		bdev_virtio_flush(ch, bdev_io);
+		return 0;
 	default:
 		return -1;
 	}
