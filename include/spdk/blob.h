@@ -1307,6 +1307,22 @@ void spdk_blob_io_write_zeroes(struct spdk_blob *blob, struct spdk_io_channel *c
 			       uint64_t offset, uint64_t length, spdk_blob_op_complete cb_fn, void *cb_arg);
 
 /**
+ * Flush the write cache of the device under the blob's blobstore.
+ *
+ * Asks the device to make writes that completed before this call durable.
+ * The flush covers the whole blobstore device, not only this blob. A device
+ * that reports no write cache or no FLUSH support completes at once, and the
+ * blobstore cannot tell whether such a device holds the data in a cache.
+ *
+ * \param blob Blob whose blobstore device is flushed.
+ * \param channel I/O channel used to submit the request.
+ * \param cb_fn Called when the operation is complete.
+ * \param cb_arg Argument passed to function cb_fn.
+ */
+void spdk_blob_io_flush(struct spdk_blob *blob, struct spdk_io_channel *channel,
+			spdk_blob_op_complete cb_fn, void *cb_arg);
+
+/**
  * Get the first blob of the blobstore. The obtained blob will be passed to
  * the callback function.
  *

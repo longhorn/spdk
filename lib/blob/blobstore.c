@@ -11908,6 +11908,41 @@ spdk_blob_io_write_zeroes(struct spdk_blob *blob, struct spdk_io_channel *channe
 			       SPDK_BLOB_WRITE_ZEROES);
 }
 
+static void
+blob_flush_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+{
+	bs_sequence_finish(seq, bserrno);
+}
+
+void
+spdk_blob_io_flush(struct spdk_blob *blob, struct spdk_io_channel *channel,
+		   spdk_blob_op_complete cb_fn, void *cb_arg)
+{
+	spdk_bs_sequence_t *seq;
+	struct spdk_bs_cpl cpl;
+
+	assert(blob != NULL);
+	assert(((struct spdk_bs_channel *)spdk_io_channel_get_ctx(channel))->bs == blob->bs);
+
+	if (blob->bs->dev->flush == NULL) {
+		/* The device has no write cache. */
+		cb_fn(cb_arg, 0);
+		return;
+	}
+
+	cpl.type = SPDK_BS_CPL_TYPE_BLOB_BASIC;
+	cpl.u.blob_basic.cb_fn = cb_fn;
+	cpl.u.blob_basic.cb_arg = cb_arg;
+
+	seq = bs_sequence_start_bs(channel, &cpl);
+	if (seq == NULL) {
+		cb_fn(cb_arg, -ENOMEM);
+		return;
+	}
+
+	bs_sequence_flush_dev(seq, blob_flush_cpl, NULL);
+}
+
 void
 spdk_blob_io_write(struct spdk_blob *blob, struct spdk_io_channel *channel,
 		   void *payload, uint64_t offset, uint64_t length,
