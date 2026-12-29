@@ -469,7 +469,7 @@ ec_handle_base_bdev_failure(struct ec_bdev *ec, struct spdk_bdev *bdev)
 				ec->failed_count++;
 			}
 
-			ec->base_states[i] = EC_BASE_STATE_FAILED;
+			ec_slot_set_state(ec, i, EC_BASE_STATE_FAILED);
 
 			if (ec->failed_count > ec->m) {
 				SPDK_ERRLOG("EC bdev %s fault tolerance exceeded: "
@@ -580,7 +580,7 @@ ec_open_base_bdevs(struct ec_bdev *ec, const char **base_bdev_names)
 				       ec->bdev.name, i);
 			ec->descs[i]       = NULL;
 			ec_slot_publish_base_bdev(ec, i, NULL);
-			ec->base_states[i] = EC_BASE_STATE_FAILED;
+			ec_slot_set_state(ec, i, EC_BASE_STATE_FAILED);
 			ec->failed_count++;
 			continue;
 		}
@@ -2476,7 +2476,7 @@ ec_replace_finish_failed(struct ec_replace_ctx *rctx, int rc)
 		ec->descs[slot] = NULL;
 	}
 
-	ec->base_states[slot]   = EC_BASE_STATE_FAILED;
+	ec_slot_set_state(ec, slot, EC_BASE_STATE_FAILED);
 	ec->needs_rebuild[slot] = false;
 
 	rctx->cb_fn(rctx->cb_arg, rc);
@@ -2629,7 +2629,7 @@ ec_replace_start_channel_walk(struct ec_replace_ctx *rctx)
 	ec->descs[slot]         = rctx->new_desc;
 	ec_slot_publish_base_bdev(ec, slot,
 				  spdk_bdev_desc_get_bdev(rctx->new_desc));
-	ec->base_states[slot]   = EC_BASE_STATE_REPLACING;
+	ec_slot_set_state(ec, slot, EC_BASE_STATE_REPLACING);
 	ec->needs_rebuild[slot] = true;
 
 	SPDK_NOTICELOG("EC bdev %s: slot %u -> REPLACING with '%s'; "
@@ -2643,7 +2643,7 @@ ec_replace_start_channel_walk(struct ec_replace_ctx *rctx)
 			    ec->bdev.name, slot);
 		ec_slot_publish_base_bdev(ec, slot, NULL);
 		ec->descs[slot]         = NULL;
-		ec->base_states[slot]   = EC_BASE_STATE_FAILED;
+		ec_slot_set_state(ec, slot, EC_BASE_STATE_FAILED);
 		ec->needs_rebuild[slot] = false;
 		ec->replace_in_progress = false;
 		spdk_bdev_close(rctx->new_desc);
