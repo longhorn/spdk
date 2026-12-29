@@ -33,13 +33,6 @@ static const struct spdk_bdev_fn_table g_ec_fn_table;
  * Async descriptor cleanup context
  * ========================================================================= */
 
-struct ec_base_bdev_cleanup_ctx {
-	struct ec_bdev         *ec;
-	uint32_t                slot;
-	struct spdk_io_channel *reset_ch;
-	bool                    quiesced;
-};
-
 static void ec_cleanup_close_descriptor(struct ec_base_bdev_cleanup_ctx *ctx);
 static void ec_cleanup_channel_cb(struct spdk_io_channel_iter *i, int status);
 static void ec_cleanup_reset_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg);
@@ -206,25 +199,26 @@ ec_cleanup_close_descriptor(struct ec_base_bdev_cleanup_ctx *ctx)
 		ec->descs[slot] = NULL;
 	}
 
-	if (ctx->quiesced) {
+	/* Under teardown the bdev's io_device is already gone and the locked
+	 * range dies with its channels; unquiescing would walk a dead device. */
+	if (ctx->quiesced && !ec->destructing) {
 		spdk_bdev_unquiesce(&ec->bdev, &ec_if, NULL, NULL);
 	}
 
 	SPDK_NOTICELOG("EC bdev %s: async cleanup complete for slot %u\n",
 		       ec->bdev.name, slot);
 
-	free(ctx);
-}
+	ctx->active = false;
 
-struct ec_cleanup_channel_ctx {
-	struct ec_base_bdev_cleanup_ctx *cleanup_ctx;
-};
+	/* A delete may be waiting on this cleanup. This frees ec when it
+	 * resumes the unregister, so it must be the last statement. */
+	ec_drain_deferred_unregister(ec);
+}
 
 static void
 ec_cleanup_channel_iter_cb(struct spdk_io_channel_iter *i)
 {
-	struct ec_cleanup_channel_ctx   *cctx  = spdk_io_channel_iter_get_ctx(i);
-	struct ec_base_bdev_cleanup_ctx *ctx   = cctx->cleanup_ctx;
+	struct ec_base_bdev_cleanup_ctx *ctx   = spdk_io_channel_iter_get_ctx(i);
 	uint32_t                         slot  = ctx->slot;
 	struct spdk_io_channel          *ch    = spdk_io_channel_iter_get_channel(i);
 	struct ec_io_channel            *ec_ch = spdk_io_channel_get_ctx(ch);
@@ -244,10 +238,7 @@ ec_cleanup_channel_iter_cb(struct spdk_io_channel_iter *i)
 static void
 ec_cleanup_channel_cb(struct spdk_io_channel_iter *i, int status)
 {
-	struct ec_cleanup_channel_ctx   *cctx = spdk_io_channel_iter_get_ctx(i);
-	struct ec_base_bdev_cleanup_ctx *ctx  = cctx->cleanup_ctx;
-
-	free(cctx);
+	struct ec_base_bdev_cleanup_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
 
 	if (status != 0) {
 		SPDK_WARNLOG("EC bdev %s: channel walk status %d; "
@@ -263,7 +254,6 @@ ec_cleanup_reset_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 {
 	struct ec_base_bdev_cleanup_ctx *ctx = cb_arg;
 	struct ec_bdev                  *ec  = ctx->ec;
-	struct ec_cleanup_channel_ctx   *cctx;
 
 	if (bdev_io) {
 		spdk_bdev_free_io(bdev_io);
@@ -280,46 +270,31 @@ ec_cleanup_reset_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 			     ec->bdev.name, ctx->slot);
 	}
 
-	cctx = calloc(1, sizeof(*cctx));
-	if (!cctx) {
-		SPDK_ERRLOG("EC bdev %s: OOM for channel walk ctx; "
-			    "closing descriptor directly\n", ec->bdev.name);
+	if (ec->destructing) {
+		/* ec_destroy_ch puts base_chans[] as the EC io_device goes away;
+		 * walking it from here would find no device. */
 		ec_cleanup_close_descriptor(ctx);
 		return;
 	}
 
-	cctx->cleanup_ctx = ctx;
-
 	spdk_for_each_channel(ec,
 		ec_cleanup_channel_iter_cb,
-		cctx,
+		ctx,
 		ec_cleanup_channel_cb);
 }
 
+/*
+ * Reset the slot's base bdev to drain its outstanding I/O, then release its
+ * channels and close it. Runs whether or not the quiesce succeeded: quiesce
+ * only holds writes back during the drain, and the slot is already FAILED, so
+ * the chain is still correct without it.
+ */
 static void
-ec_cleanup_quiesce_cb(void *cb_arg, int status)
+ec_cleanup_reset_slot(struct ec_base_bdev_cleanup_ctx *ctx)
 {
-	struct ec_base_bdev_cleanup_ctx *ctx  = cb_arg;
-	struct ec_bdev                  *ec   = ctx->ec;
-	uint32_t                         slot = ctx->slot;
-	int                              rc;
-
-	if (status != 0) {
-		SPDK_ERRLOG("EC bdev %s: quiesce failed (status %d); "
-			    "closing descriptor without full cleanup\n",
-			    ec->bdev.name, status);
-		/* Closes without draining; retract the cached bdev pointer
-		 * before the close. */
-		if (ec->descs[slot]) {
-			ec_slot_publish_base_bdev(ec, slot, NULL);
-			spdk_bdev_close(ec->descs[slot]);
-			ec->descs[slot] = NULL;
-		}
-		free(ctx);
-		return;
-	}
-
-	ctx->quiesced = true;
+	struct ec_bdev *ec   = ctx->ec;
+	uint32_t        slot = ctx->slot;
+	int             rc;
 
 	if (!ec->descs[slot]) {
 		SPDK_WARNLOG("EC bdev %s: slot %u descriptor already NULL "
@@ -351,25 +326,66 @@ ec_cleanup_quiesce_cb(void *cb_arg, int status)
 }
 
 static void
+ec_cleanup_quiesce_cb(void *cb_arg, int status)
+{
+	struct ec_base_bdev_cleanup_ctx *ctx = cb_arg;
+
+	if (status != 0) {
+		SPDK_WARNLOG("EC bdev %s: quiesce of slot %u failed (status %d); "
+			     "cleaning up without it\n",
+			     ctx->ec->bdev.name, ctx->slot, status);
+	} else {
+		ctx->quiesced = true;
+	}
+
+	if (ctx->ec->destructing) {
+		/* Teardown closes every descriptor and destroys every channel
+		 * itself, and the io_devices may already be gone; walking them
+		 * from here would assert. Finish without the drain. */
+		ec_cleanup_close_descriptor(ctx);
+		return;
+	}
+
+	ec_cleanup_reset_slot(ctx);
+}
+
+static void
 ec_start_base_bdev_cleanup(struct ec_bdev *ec, uint32_t slot)
 {
-	struct ec_base_bdev_cleanup_ctx *ctx;
+	struct ec_base_bdev_cleanup_ctx *ctx = &ec->cleanup[slot];
+	int                              rc;
+
+	if (ec->destructing) {
+		/* Teardown releases every channel and closes every descriptor
+		 * itself. A quiesce against a bdev being freed would fire its
+		 * callback on freed memory. */
+		return;
+	}
+
+	if (ctx->active) {
+		/* The hot-remove handler and a replacement rollback can both ask
+		 * for this slot's cleanup; the one already running owns it. */
+		SPDK_DEBUGLOG(bdev_ec, "EC bdev %s: cleanup for slot %u already running\n",
+			      ec->bdev.name, slot);
+		return;
+	}
 
 	SPDK_NOTICELOG("EC bdev %s: starting async cleanup for slot %u\n",
 		       ec->bdev.name, slot);
 
-	ctx = calloc(1, sizeof(*ctx));
-	if (!ctx) {
-		SPDK_ERRLOG("EC bdev %s: OOM for cleanup ctx slot %u\n",
-			    ec->bdev.name, slot);
-		return;
-	}
-
 	ctx->ec       = ec;
 	ctx->slot     = slot;
+	ctx->reset_ch = NULL;
 	ctx->quiesced = false;
+	ctx->active   = true;
 
-	spdk_bdev_quiesce(&ec->bdev, &ec_if, ec_cleanup_quiesce_cb, ctx);
+	rc = spdk_bdev_quiesce(&ec->bdev, &ec_if, ec_cleanup_quiesce_cb, ctx);
+	if (rc != 0) {
+		/* The quiesce was never submitted, so its callback will not run. */
+		SPDK_WARNLOG("EC bdev %s: quiesce submit for slot %u failed (rc=%d); "
+			     "cleaning up without it\n", ec->bdev.name, slot, rc);
+		ec_cleanup_reset_slot(ctx);
+	}
 }
 
 /*
@@ -388,6 +404,25 @@ ec_teardown_must_defer(const struct ec_bdev *ec)
 	       ec->create_in_progress ||
 	       (ec->scrub_ctx != NULL && ec->scrub_ctx->io_in_flight) ||
 	       (ec->rebuild_ctx != NULL && ec->rebuild_ctx->io_in_flight);
+}
+
+/*
+ * True while a slot cleanup has reset or channel-walk callbacks pending that
+ * point into ec. Only the unregister path waits on it: freeing ec under those
+ * callbacks would run them on freed memory. Other slots may fail and start
+ * their own cleanup meanwhile; the bdev layer queues the overlapping quiesces.
+ */
+static inline bool
+ec_slot_cleanup_active(const struct ec_bdev *ec)
+{
+	uint32_t i;
+
+	for (i = 0; i < ec->n; i++) {
+		if (ec->cleanup[i].active) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /*
@@ -1750,7 +1785,7 @@ ec_device_unregister_done(void *io_device)
 	 * io_outstanding assert. Defer the rest of teardown until the persist
 	 * drains (ec_drain_deferred_unregister resumes it).
 	 */
-	if (ec_teardown_must_defer(ec)) {
+	if (ec_teardown_must_defer(ec) || ec_slot_cleanup_active(ec)) {
 		ec->unregister_release_pending = true;
 		return;
 	}
@@ -1801,7 +1836,8 @@ ec_drain_deferred_unregister(struct ec_bdev *ec)
 {
 	uint32_t i;
 
-	if (ec_teardown_must_defer(ec) || !ec->unregister_release_pending) {
+	if (ec_teardown_must_defer(ec) || ec_slot_cleanup_active(ec) ||
+	    !ec->unregister_release_pending) {
 		return;
 	}
 
@@ -2476,16 +2512,12 @@ ec_bdev_delete(const char *name, spdk_bdev_unregister_cb cb_fn, void *cb_arg)
 
 struct ec_replace_chan_ctx {
 	struct ec_replace_ctx *rctx;
-	int                    rc;   /* failure rc carried through the release walk */
 };
 
 static void ec_replace_acquire_chan_iter(struct spdk_io_channel_iter *i);
 static void ec_replace_chan_walk_done(struct spdk_io_channel_iter *i, int status);
 static void ec_replace_finish(struct ec_replace_ctx *rctx, int rc);
 static void ec_replace_start_channel_walk(struct ec_replace_ctx *rctx);
-static void ec_replace_release_chan_iter(struct spdk_io_channel_iter *i);
-static void ec_replace_release_done(struct spdk_io_channel_iter *i, int status);
-static void ec_replace_finish_failed(struct ec_replace_ctx *rctx, int rc);
 
 
 static void
@@ -2493,6 +2525,19 @@ ec_replace_finish(struct ec_replace_ctx *rctx, int rc)
 {
 	struct ec_bdev *ec   = rctx->ec;
 	uint32_t        slot = rctx->slot;
+
+	if (ec_slot_state(ec, slot) == EC_BASE_STATE_FAILED) {
+		/*
+		 * The replacement disk was removed during the channel walk. The
+		 * hot-remove handler has already failed the slot and owns its
+		 * cleanup; nothing here may touch the slot again.
+		 */
+		SPDK_WARNLOG("EC bdev %s: slot %u failed during the replacement walk\n",
+			     ec->bdev.name, slot);
+		rctx->cb_fn(rctx->cb_arg, rc != 0 ? rc : -ENODEV);
+		free(rctx);
+		return;
+	}
 
 	ec->replace_in_progress = false;
 
@@ -2540,91 +2585,24 @@ ec_replace_finish(struct ec_replace_ctx *rctx, int rc)
 	}
 
 	SPDK_ERRLOG("EC bdev %s: hot-swap of slot %u failed (rc=%d); "
-		    "releasing channels and reverting to FAILED\n",
+		    "reverting to FAILED and cleaning up the replacement\n",
 		    ec->bdev.name, slot, rc);
 
 	/*
-	 * The acquire walk may have set base_chans[slot] on threads it visited
-	 * before failing. Those channels reference rctx->new_desc; release them
-	 * on every thread before closing the descriptor. Closing a descriptor
-	 * with live channels leaves the next replace's acquire iter putting a
-	 * freed channel (use-after-free), so the close must wait for the walk.
+	 * The acquire walk may have opened base_chans[slot] on some threads, and
+	 * a write or flush may already be in flight there, since REPLACING slots
+	 * take live I/O. Mark the slot FAILED first so no new fan-out selects it,
+	 * then run the same quiesce, reset, release and close sequence a failed
+	 * disk gets: the reset drains those children before the channels are put.
+	 * descs[slot] still owns new_desc; the cleanup closes it. A NULL means the
+	 * replacement disk died mid-replace and its hot-remove cleanup already
+	 * ran.
 	 */
-	{
-		struct ec_replace_chan_ctx *cctx = calloc(1, sizeof(*cctx));
-
-		if (cctx != NULL) {
-			cctx->rctx = rctx;
-			cctx->rc   = rc;
-			spdk_for_each_channel(ec, ec_replace_release_chan_iter,
-					      cctx, ec_replace_release_done);
-			return;
-		}
-	}
-
-	/*
-	 * Best-effort fallback if even the tiny release-walk ctx cannot be
-	 * allocated (vanishingly unlikely during an already-failing replace):
-	 * close synchronously and accept the rare dangling per-thread channel.
-	 */
-	SPDK_ERRLOG("EC bdev %s: OOM for replace release walk on slot %u; "
-		    "closing descriptor best-effort\n", ec->bdev.name, slot);
-	ec_replace_finish_failed(rctx, rc);
-}
-
-/*
- * Put base_chans[slot] on the running thread, if the acquire walk had set it,
- * so the descriptor can be closed safely once the walk completes.
- */
-static void
-ec_replace_release_chan_iter(struct spdk_io_channel_iter *i)
-{
-	struct ec_replace_chan_ctx *cctx  = spdk_io_channel_iter_get_ctx(i);
-	uint32_t                    slot  = cctx->rctx->slot;
-	struct spdk_io_channel     *ch    = spdk_io_channel_iter_get_channel(i);
-	struct ec_io_channel       *ec_ch = spdk_io_channel_get_ctx(ch);
-
-	if (ec_ch->base_chans[slot]) {
-		spdk_put_io_channel(ec_ch->base_chans[slot]);
-		ec_ch->base_chans[slot] = NULL;
-	}
-
-	spdk_for_each_channel_continue(i, 0);
-}
-
-static void
-ec_replace_release_done(struct spdk_io_channel_iter *i, int status)
-{
-	struct ec_replace_chan_ctx *cctx = spdk_io_channel_iter_get_ctx(i);
-	struct ec_replace_ctx      *rctx = cctx->rctx;
-	int                         rc   = cctx->rc;
-
-	(void)status;
-	free(cctx);
-	ec_replace_finish_failed(rctx, rc);
-}
-
-/* Close the replacement descriptor, revert the slot to FAILED, report rc. */
-static void
-ec_replace_finish_failed(struct ec_replace_ctx *rctx, int rc)
-{
-	struct ec_bdev *ec   = rctx->ec;
-	uint32_t        slot = rctx->slot;
-
-	/*
-	 * descs[slot] is the sole owner of new_desc (set in
-	 * ec_replace_start_channel_walk). A NULL here means the failure-cleanup
-	 * chain for a replacement disk that died mid-replace already closed it --
-	 * closing new_desc again would double-close.
-	 */
-	if (ec->descs[slot] != NULL) {
-		ec_slot_publish_base_bdev(ec, slot, NULL);
-		spdk_bdev_close(ec->descs[slot]);
-		ec->descs[slot] = NULL;
-	}
-
 	ec_slot_set_state(ec, slot, EC_BASE_STATE_FAILED);
 	ec->needs_rebuild[slot] = false;
+	if (ec->descs[slot] != NULL) {
+		ec_start_base_bdev_cleanup(ec, slot);
+	}
 
 	rctx->cb_fn(rctx->cb_arg, rc);
 	free(rctx);
@@ -2699,6 +2677,16 @@ ec_bdev_replace_base_bdev(const char *ec_name, uint32_t slot,
 	}
 
 	if (ec->replace_in_progress) {
+		return -EBUSY;
+	}
+
+	if (ec->descs[slot] != NULL) {
+		/*
+		 * The slot's previous disk is still being cleaned up: its
+		 * descriptor is closed and its channels released asynchronously.
+		 * Replacing now would hand that cleanup the new disk. The caller
+		 * retries, as for a rebuild in progress.
+		 */
 		return -EBUSY;
 	}
 

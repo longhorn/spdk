@@ -552,6 +552,20 @@ struct ec_resize_ctx {
  * Maps logical addresses across k data disks and m parity disks.
  */
 struct ec_rmw_ctx;  /* defined later in this header */
+/*
+ * Per-slot cleanup state for a failed base bdev: quiesce, reset, release the
+ * slot's channels, close the descriptor. Embedded in ec_bdev so the cleanup
+ * never has to allocate, and so a second request for the same slot while one
+ * is running is a no-op. Home-thread only.
+ */
+struct ec_base_bdev_cleanup_ctx {
+	struct ec_bdev         *ec;
+	uint32_t                slot;
+	struct spdk_io_channel *reset_ch;
+	bool                    quiesced;
+	bool                    active;
+};
+
 struct ec_bdev {
 	/* Generic SPDK bdev structure (must be first) */
 	struct spdk_bdev bdev;
@@ -746,6 +760,9 @@ struct ec_bdev {
 	 */
 	bool                     dedicated_release_pending[EC_MAX_BASE_BDEVS];
 	bool                     unregister_release_pending;
+
+	/* [home] One cleanup state per slot; see ec_base_bdev_cleanup_ctx. */
+	struct ec_base_bdev_cleanup_ctx cleanup[EC_MAX_BASE_BDEVS];
 
 	/*
 	 * Bit-clear waiter queue (write-into-unmapped path).
