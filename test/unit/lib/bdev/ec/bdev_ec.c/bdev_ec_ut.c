@@ -46,14 +46,26 @@ DEFINE_STUB(spdk_bdev_get_by_name, struct spdk_bdev *, (const char *bdev_name), 
 DEFINE_STUB(spdk_bdev_open_ext, int, (const char *bdev_name, bool write,
 				      spdk_bdev_event_cb_t event_cb, void *event_ctx,
 				      struct spdk_bdev_desc **desc), 0);
-DEFINE_STUB_V(spdk_bdev_close, (struct spdk_bdev_desc *desc));
+static uint32_t g_ut_close_calls;
+
+void
+spdk_bdev_close(struct spdk_bdev_desc *desc)
+{
+	g_ut_close_calls++;
+}
 DEFINE_STUB(spdk_bdev_get_name, const char *, (const struct spdk_bdev *bdev), "base");
 DEFINE_STUB(spdk_bdev_register, int, (struct spdk_bdev *bdev), 0);
 DEFINE_STUB_V(spdk_bdev_unregister, (struct spdk_bdev *bdev, spdk_bdev_unregister_cb cb_fn,
 				     void *cb_arg));
 DEFINE_STUB(spdk_bdev_unregister_by_name, int, (const char *bdev_name,
 		struct spdk_bdev_module *module, spdk_bdev_unregister_cb cb_fn, void *cb_arg), 0);
-DEFINE_STUB_V(spdk_bdev_destruct_done, (struct spdk_bdev *bdev, int bdeverrno));
+static uint32_t g_ut_destruct_done_calls;
+
+void
+spdk_bdev_destruct_done(struct spdk_bdev *bdev, int bdeverrno)
+{
+	g_ut_destruct_done_calls++;
+}
 DEFINE_STUB(spdk_bdev_get_io_channel, struct spdk_io_channel *,
 	    (struct spdk_bdev_desc *desc), NULL);
 DEFINE_STUB(spdk_bdev_reset, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
@@ -107,10 +119,40 @@ spdk_bdev_queue_io_wait(struct spdk_bdev *bdev, struct spdk_io_channel *ch,
 	g_ut_io_wait_entry = entry;
 	return 0;
 }
-DEFINE_STUB(spdk_bdev_quiesce, int, (struct spdk_bdev *bdev, struct spdk_bdev_module *module,
-				     spdk_bdev_quiesce_cb cb_fn, void *cb_arg), 0);
-DEFINE_STUB(spdk_bdev_unquiesce, int, (struct spdk_bdev *bdev, struct spdk_bdev_module *module,
-				       spdk_bdev_quiesce_cb cb_fn, void *cb_arg), 0);
+
+/*
+ * Recording stand-in for the whole-bdev quiesce. The callback of each call
+ * is kept so a test can finish the quiesce when it chooses. Reset
+ * g_ut_quiesce in each test that reaches a quiesce.
+ */
+static struct {
+	uint32_t             calls;
+	spdk_bdev_quiesce_cb cb[EC_MAX_BASE_BDEVS];
+	void                *cb_arg[EC_MAX_BASE_BDEVS];
+} g_ut_quiesce;
+
+int
+spdk_bdev_quiesce(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+		  spdk_bdev_quiesce_cb cb_fn, void *cb_arg)
+{
+	uint32_t i = g_ut_quiesce.calls++;
+
+	SPDK_CU_ASSERT_FATAL(i < EC_MAX_BASE_BDEVS);
+	g_ut_quiesce.cb[i] = cb_fn;
+	g_ut_quiesce.cb_arg[i] = cb_arg;
+	return 0;
+}
+
+static uint32_t g_ut_unquiesce_calls;
+
+int
+spdk_bdev_unquiesce(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+		    spdk_bdev_quiesce_cb cb_fn, void *cb_arg)
+{
+	g_ut_unquiesce_calls++;
+	return 0;
+}
+
 DEFINE_STUB(spdk_bdev_unquiesce_range, int, (struct spdk_bdev *bdev,
 		struct spdk_bdev_module *module, uint64_t offset, uint64_t length,
 		spdk_bdev_quiesce_cb cb_fn, void *cb_arg), 0);
@@ -147,12 +189,32 @@ DEFINE_STUB_V(spdk_io_device_register, (void *io_device, spdk_io_channel_create_
 					const char *name));
 DEFINE_STUB_V(spdk_io_device_unregister, (void *io_device,
 		spdk_io_device_unregister_cb unregister_cb));
-DEFINE_STUB_V(spdk_for_each_channel, (void *io_device, spdk_channel_msg fn, void *ctx,
-				      spdk_channel_for_each_cpl cpl));
+/*
+ * Recording stand-in for the channel walk. Only the last walk is kept, so a
+ * test finishes one walk before it starts the next.
+ */
+static struct {
+	uint32_t                  calls;
+	void                     *ctx;
+	spdk_channel_for_each_cpl cpl;
+} g_ut_channel_walk;
+
+void
+spdk_for_each_channel(void *io_device, spdk_channel_msg fn, void *ctx,
+		      spdk_channel_for_each_cpl cpl)
+{
+	g_ut_channel_walk.calls++;
+	g_ut_channel_walk.ctx = ctx;
+	g_ut_channel_walk.cpl = cpl;
+}
 DEFINE_STUB_V(spdk_for_each_channel_continue, (struct spdk_io_channel_iter *i, int status));
 DEFINE_STUB(spdk_io_channel_iter_get_channel, struct spdk_io_channel *,
 	    (struct spdk_io_channel_iter *i), NULL);
-DEFINE_STUB(spdk_io_channel_iter_get_ctx, void *, (struct spdk_io_channel_iter *i), NULL);
+void *
+spdk_io_channel_iter_get_ctx(struct spdk_io_channel_iter *i)
+{
+	return g_ut_channel_walk.ctx;
+}
 DEFINE_STUB(spdk_get_thread, struct spdk_thread *, (void), NULL);
 DEFINE_STUB(spdk_thread_get_name, const char *, (const struct spdk_thread *thread), "ut");
 DEFINE_STUB(spdk_thread_send_msg, int,
@@ -1385,6 +1447,259 @@ test_dedicated_release_unregister_precedence(void)
 }
 
 /*
+ * Unit coverage: per-slot cleanup against delete.
+ *
+ * A slot cleanup is quiesce, reset, channel walk, descriptor close. The
+ * stubs park each step so the test can interleave two cleanups with a
+ * delete and a replacement rollback. ec is heap allocated because the
+ * unregister tail frees it.
+ */
+
+static struct ec_bdev *
+ut_alloc_cleanup_ec(struct spdk_bdev *bases)
+{
+	struct ec_bdev *ec;
+	uint32_t        i;
+
+	ec = calloc(1, sizeof(*ec));
+	SPDK_CU_ASSERT_FATAL(ec != NULL);
+	ut_init_ec(ec, 4, 2, 64, (1ull << 30) / UT_BLOCKLEN);
+	ec->bdev.name = strdup("ec_ut_cleanup");
+	SPDK_CU_ASSERT_FATAL(ec->bdev.name != NULL);
+
+	/* One bdev per slot so a hot-remove can name a single slot. */
+	for (i = 0; i < ec->n; i++) {
+		ec->descs[i] = (struct spdk_bdev_desc *)&bases[i];
+		ec_slot_publish_base_bdev(ec, i, &bases[i]);
+	}
+
+	memset(&g_ut_quiesce, 0, sizeof(g_ut_quiesce));
+	memset(&g_ut_channel_walk, 0, sizeof(g_ut_channel_walk));
+	g_ut_close_calls = 0;
+	g_ut_unquiesce_calls = 0;
+	g_ut_destruct_done_calls = 0;
+	return ec;
+}
+
+/* Finish the quiesce recorded as call quiesce_idx with the given status,
+ * then the channel walk it leads to. The reset is skipped because the
+ * channel stub returns NULL. */
+static void
+ut_finish_slot_cleanup(uint32_t quiesce_idx, int quiesce_status)
+{
+	uint32_t walks = g_ut_channel_walk.calls;
+
+	SPDK_CU_ASSERT_FATAL(quiesce_idx < g_ut_quiesce.calls);
+	g_ut_quiesce.cb[quiesce_idx](g_ut_quiesce.cb_arg[quiesce_idx], quiesce_status);
+	SPDK_CU_ASSERT_FATAL(g_ut_channel_walk.calls == walks + 1);
+	g_ut_channel_walk.cpl(NULL, 0);
+}
+
+static void
+test_cleanup_defers_unregister(void)
+{
+	struct spdk_bdev bases[EC_MAX_BASE_BDEVS] = {};
+	struct ec_bdev  *ec = ut_alloc_cleanup_ec(bases);
+
+	ec->bdev_registered = true;
+
+	/* Two slots fail; each cleanup parks in its quiesce. */
+	ec_slot_set_state(ec, 0, EC_BASE_STATE_FAILED);
+	ec_slot_set_state(ec, 1, EC_BASE_STATE_FAILED);
+	ec_start_base_bdev_cleanup(ec, 0);
+	ec_start_base_bdev_cleanup(ec, 1);
+	CU_ASSERT(ec->cleanup[0].active);
+	CU_ASSERT(ec->cleanup[1].active);
+	CU_ASSERT(g_ut_quiesce.calls == 2);
+
+	/* A second request for a running slot is ignored. */
+	ec_start_base_bdev_cleanup(ec, 0);
+	CU_ASSERT(g_ut_quiesce.calls == 2);
+
+	/* The delete arrives mid-cleanup, in the order ec_destruct runs it:
+	 * destructing first, then the unregister callback once the channels
+	 * are gone. It must wait, not free ec. */
+	ec->destructing = true;
+	ec_device_unregister_done(ec);
+	CU_ASSERT(ec->unregister_release_pending);
+	CU_ASSERT(g_ut_destruct_done_calls == 0);
+
+	/* The first cleanup finishes. Under teardown it closes the descriptor
+	 * without a channel walk; the second cleanup still holds the delete. */
+	g_ut_quiesce.cb[0](g_ut_quiesce.cb_arg[0], 0);
+	CU_ASSERT(!ec->cleanup[0].active);
+	CU_ASSERT(ec->descs[0] == NULL);
+	CU_ASSERT(g_ut_close_calls == 1);
+	CU_ASSERT(ec->unregister_release_pending);
+	CU_ASSERT(g_ut_destruct_done_calls == 0);
+
+	/* The last cleanup resumes the delete, which closes the other four
+	 * descriptors, completes the destruct once and frees ec. */
+	g_ut_quiesce.cb[1](g_ut_quiesce.cb_arg[1], 0);
+	CU_ASSERT(g_ut_channel_walk.calls == 0);
+	CU_ASSERT(g_ut_unquiesce_calls == 0);
+	CU_ASSERT(g_ut_close_calls == 6);
+	CU_ASSERT(g_ut_destruct_done_calls == 1);
+}
+
+static void
+test_cleanup_under_teardown(void)
+{
+	struct spdk_bdev bases[EC_MAX_BASE_BDEVS] = {};
+	struct ec_bdev  *ec = ut_alloc_cleanup_ec(bases);
+
+	ec->bdev_registered = true;
+
+	/*
+	 * A delete starts while slot 0 is parked in its quiesce. The cleanup
+	 * must close the descriptor without walking the channels or
+	 * unquiescing; both would touch an io_device that is being freed.
+	 */
+	ec_slot_set_state(ec, 0, EC_BASE_STATE_FAILED);
+	ec_start_base_bdev_cleanup(ec, 0);
+	CU_ASSERT(g_ut_quiesce.calls == 1);
+
+	ec->destructing = true;
+	g_ut_quiesce.cb[0](g_ut_quiesce.cb_arg[0], 0);
+	CU_ASSERT(g_ut_channel_walk.calls == 0);
+	CU_ASSERT(g_ut_unquiesce_calls == 0);
+	CU_ASSERT(!ec->cleanup[0].active);
+	CU_ASSERT(ec->descs[0] == NULL);
+	CU_ASSERT(g_ut_close_calls == 1);
+
+	/* A cleanup requested after the delete began is refused. */
+	ec_slot_set_state(ec, 1, EC_BASE_STATE_FAILED);
+	ec_start_base_bdev_cleanup(ec, 1);
+	CU_ASSERT(!ec->cleanup[1].active);
+	CU_ASSERT(g_ut_quiesce.calls == 1);
+
+	/* Nothing holds the delete; it closes the other five descriptors,
+	 * completes the destruct once and frees ec. */
+	ec_device_unregister_done(ec);
+	CU_ASSERT(g_ut_close_calls == 6);
+	CU_ASSERT(g_ut_destruct_done_calls == 1);
+}
+
+static void
+test_cleanup_quiesce_failure(void)
+{
+	struct spdk_bdev bases[EC_MAX_BASE_BDEVS] = {};
+	struct ec_bdev  *ec = ut_alloc_cleanup_ec(bases);
+
+	/* The quiesce fails. The cleanup goes on without the range lock, so
+	 * there is nothing to unquiesce at the end. */
+	ec_slot_set_state(ec, 0, EC_BASE_STATE_FAILED);
+	ec_start_base_bdev_cleanup(ec, 0);
+	ut_finish_slot_cleanup(0, -EIO);
+	CU_ASSERT(!ec->cleanup[0].active);
+	CU_ASSERT(ec->descs[0] == NULL);
+	CU_ASSERT(g_ut_unquiesce_calls == 0);
+
+	/* A quiesce that succeeded is undone once the descriptor is closed. */
+	ec_slot_set_state(ec, 1, EC_BASE_STATE_FAILED);
+	ec_start_base_bdev_cleanup(ec, 1);
+	ut_finish_slot_cleanup(1, 0);
+	CU_ASSERT(ec->descs[1] == NULL);
+	CU_ASSERT(g_ut_unquiesce_calls == 1);
+
+	/* No delete was pending, so ec is still ours to free. */
+	CU_ASSERT(g_ut_destruct_done_calls == 0);
+	free(ec->bdev.name);
+	free(ec);
+}
+
+static int  g_ut_replace_rc;
+static bool g_ut_replace_cb_called;
+
+static void
+ut_replace_cb(void *cb_arg, int rc)
+{
+	g_ut_replace_cb_called = true;
+	g_ut_replace_rc = rc;
+}
+
+static struct ec_replace_ctx *
+ut_alloc_replace_ctx(struct ec_bdev *ec, uint32_t slot)
+{
+	struct ec_replace_ctx *rctx = calloc(1, sizeof(*rctx));
+
+	SPDK_CU_ASSERT_FATAL(rctx != NULL);
+	rctx->ec    = ec;
+	rctx->slot  = slot;
+	rctx->cb_fn = ut_replace_cb;
+	g_ut_replace_cb_called = false;
+	g_ut_replace_rc = 0;
+	return rctx;
+}
+
+static void
+test_replace_rollback_cleanup(void)
+{
+	struct spdk_bdev       bases[EC_MAX_BASE_BDEVS] = {};
+	struct ec_bdev        *ec = ut_alloc_cleanup_ec(bases);
+	struct ec_replace_ctx *rctx;
+
+	/*
+	 * Case 1: the replacement disk in slot 2 is removed while the
+	 * channel walk runs. The hot-remove handler fails the slot and starts
+	 * its cleanup; the walk result must then leave the slot alone.
+	 */
+	ec_slot_set_state(ec, 2, EC_BASE_STATE_REPLACING);
+	ec->needs_rebuild[2] = true;
+	ec->replace_in_progress = true;
+	rctx = ut_alloc_replace_ctx(ec, 2);
+
+	ec_handle_base_bdev_failure(ec, &bases[2]);
+	CU_ASSERT(ec_slot_state(ec, 2) == EC_BASE_STATE_FAILED);
+	CU_ASSERT(!ec->needs_rebuild[2]);
+	CU_ASSERT(!ec->replace_in_progress);
+	CU_ASSERT(ec->failed_count == 0);
+	CU_ASSERT(ec->cleanup[2].active);
+	CU_ASSERT(g_ut_quiesce.calls == 1);
+
+	ec_replace_finish(rctx, 0);
+	CU_ASSERT(g_ut_replace_cb_called);
+	CU_ASSERT(g_ut_replace_rc == -ENODEV);
+	CU_ASSERT(g_ut_quiesce.calls == 1);
+	CU_ASSERT(ec->descs[2] != NULL);
+
+	ut_finish_slot_cleanup(0, 0);
+	CU_ASSERT(!ec->cleanup[2].active);
+	CU_ASSERT(ec->descs[2] == NULL);
+	CU_ASSERT(g_ut_close_calls == 1);
+
+	/*
+	 * Case 2: the channel walk for slot 3 fails while its disk is alive.
+	 * The rollback fails the slot and runs the same cleanup a dead disk
+	 * gets, so children already in flight drain before the close.
+	 */
+	ec_slot_set_state(ec, 3, EC_BASE_STATE_REPLACING);
+	ec->needs_rebuild[3] = true;
+	ec->replace_in_progress = true;
+	rctx = ut_alloc_replace_ctx(ec, 3);
+
+	ec_replace_finish(rctx, -EIO);
+	CU_ASSERT(g_ut_replace_cb_called);
+	CU_ASSERT(g_ut_replace_rc == -EIO);
+	CU_ASSERT(ec_slot_state(ec, 3) == EC_BASE_STATE_FAILED);
+	CU_ASSERT(!ec->needs_rebuild[3]);
+	CU_ASSERT(!ec->replace_in_progress);
+	CU_ASSERT(ec->cleanup[3].active);
+	CU_ASSERT(g_ut_quiesce.calls == 2);
+	CU_ASSERT(ec->descs[3] != NULL);
+
+	ut_finish_slot_cleanup(1, 0);
+	CU_ASSERT(!ec->cleanup[3].active);
+	CU_ASSERT(ec->descs[3] == NULL);
+	CU_ASSERT(g_ut_close_calls == 2);
+
+	/* No delete was pending, so ec is still ours to free. */
+	CU_ASSERT(g_ut_destruct_done_calls == 0);
+	free(ec->bdev.name);
+	free(ec);
+}
+
+/*
  * The bitmap slot I/O extent must never exceed one reserved slot, or a persist
  * would write past it into the WIB strips and user data. At the ceiling
  * (num_stripes == ec_max_num_stripes) the invariant must still hold -- this is
@@ -2081,6 +2396,10 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_dedicated_channel_release);
 	CU_ADD_TEST(suite, test_dedicated_release_deferred_gate);
 	CU_ADD_TEST(suite, test_dedicated_release_unregister_precedence);
+	CU_ADD_TEST(suite, test_cleanup_defers_unregister);
+	CU_ADD_TEST(suite, test_cleanup_under_teardown);
+	CU_ADD_TEST(suite, test_cleanup_quiesce_failure);
+	CU_ADD_TEST(suite, test_replace_rollback_cleanup);
 	CU_ADD_TEST(suite, test_bitmap_slot_io_within_reserved);
 	CU_ADD_TEST(suite, test_wib_fits_strip_at_ceiling);
 
