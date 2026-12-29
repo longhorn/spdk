@@ -597,6 +597,8 @@ struct ec_bdev {
 	struct spdk_bdev *base_bdevs[EC_MAX_BASE_BDEVS];
 
 	/* Failure Tracking */
+	/* [shared] Home writes through ec_slot_set_state; submitter-side
+	 * fan-outs read through ec_slot_state and the accessors below. */
 	enum ec_base_bdev_state base_states[EC_MAX_BASE_BDEVS];
 
 	uint32_t failed_count;         /* non-NORMAL slot count (FAILED + REPLACING) */
@@ -1266,6 +1268,24 @@ ec_wib_total_size(const struct ec_bdev *ec)
 }
 
 /*
+ * Slot state is written on the home thread and read on submitter threads
+ * by the fan-outs. Write it with release and read it with acquire, so a
+ * submitter that sees a new state also sees what home did before storing
+ * it, such as marking a slot FAILED before its cleanup starts.
+ */
+static inline void
+ec_slot_set_state(struct ec_bdev *ec, uint32_t slot, enum ec_base_bdev_state state)
+{
+	__atomic_store_n(&ec->base_states[slot], state, __ATOMIC_RELEASE);
+}
+
+static inline enum ec_base_bdev_state
+ec_slot_state(const struct ec_bdev *ec, uint32_t slot)
+{
+	return __atomic_load_n(&ec->base_states[slot], __ATOMIC_ACQUIRE);
+}
+
+/*
  * True only for NORMAL slots. REPLACING slots have a live descriptor but
  * their data is incomplete until rebuild finishes; reading them during
  * reconstruction would silently corrupt the result.
@@ -1273,7 +1293,7 @@ ec_wib_total_size(const struct ec_bdev *ec)
 static inline bool
 ec_slot_is_readable(const struct ec_bdev *ec, uint32_t slot)
 {
-	return ec->base_states[slot] == EC_BASE_STATE_NORMAL;
+	return ec_slot_state(ec, slot) == EC_BASE_STATE_NORMAL;
 }
 
 /*
@@ -1283,8 +1303,9 @@ ec_slot_is_readable(const struct ec_bdev *ec, uint32_t slot)
 static inline bool
 ec_slot_is_writable(const struct ec_bdev *ec, uint32_t slot)
 {
-	return ec->base_states[slot] == EC_BASE_STATE_NORMAL ||
-	       ec->base_states[slot] == EC_BASE_STATE_REPLACING;
+	enum ec_base_bdev_state state = ec_slot_state(ec, slot);
+
+	return state == EC_BASE_STATE_NORMAL || state == EC_BASE_STATE_REPLACING;
 }
 
 /*
@@ -1301,7 +1322,7 @@ ec_only_parity_failed(const struct ec_bdev *ec)
 		return false;
 	}
 	for (i = 0; i < ec->k; i++) {
-		if (ec->base_states[i] != EC_BASE_STATE_NORMAL) {
+		if (ec_slot_state(ec, i) != EC_BASE_STATE_NORMAL) {
 			return false;
 		}
 	}

@@ -254,7 +254,7 @@ ec_rebuild_finish(struct ec_rebuild_ctx *ctx, int rc)
 		for (i = 0; i < ec->n; i++) {
 			if (ec->base_states[i] == EC_BASE_STATE_REPLACING &&
 			    ec->needs_rebuild[i]) {
-				ec->base_states[i]  = EC_BASE_STATE_NORMAL;
+				ec_slot_set_state(ec, i, EC_BASE_STATE_NORMAL);
 				ec->needs_rebuild[i] = false;
 				ec->failed_count--;
 
