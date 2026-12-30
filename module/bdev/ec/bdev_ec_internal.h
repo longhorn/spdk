@@ -295,6 +295,8 @@ struct ec_rebuild_ctx {
 	/* DMA-safe I/O buffers, one per slot; reused across all stripes. */
 	uint8_t         *chunk_bufs[EC_MAX_BASE_BDEVS];
 	struct iovec     chunk_iovs[EC_MAX_BASE_BDEVS];
+	/* Slots that were read into chunk_bufs, one bit per slot. */
+	uint64_t         src_slots;
 
 	/* Dedicated I/O channels, separate from user ec_io_channel instances. */
 	struct spdk_io_channel *rebuild_chans[EC_MAX_BASE_BDEVS];
@@ -508,6 +510,8 @@ struct ec_scrub_ctx {
 	uint8_t         *chunk_bufs[EC_MAX_BASE_BDEVS];
 	struct iovec     chunk_iovs[EC_MAX_BASE_BDEVS];
 	uint64_t         chunk_bytes;
+	/* Slots that were read into chunk_bufs, one bit per slot. */
+	uint64_t         src_slots;
 
 	/* write half: only parity slots */
 	uint32_t         writes_remaining;
@@ -564,6 +568,12 @@ struct ec_base_bdev_cleanup_ctx {
 	struct spdk_io_channel *reset_ch;
 	bool                    quiesced;
 	bool                    active;
+	/*
+	 * Block count when the quiesce was requested. A resize may land while
+	 * the quiesce is queued, so the unquiesce must unlock this range, not
+	 * the current bdev.blockcnt.
+	 */
+	uint64_t                quiesced_blockcnt;
 };
 
 struct ec_bdev {
@@ -1101,6 +1111,9 @@ struct ec_rmw_ctx {
 	 */
 	uint8_t                 *chunk_bufs[EC_MAX_BASE_BDEVS];
 	struct iovec             chunk_iovs[EC_MAX_BASE_BDEVS];
+
+	/* Slots that were read into chunk_bufs, one bit per slot. */
+	uint64_t                 src_slots;
 
 	/* Number of read completions still pending */
 	uint32_t                 reads_remaining;
@@ -1813,6 +1826,15 @@ struct ec_rebuild_progress {
 	uint32_t slots_to_rebuild;
 };
 
+/* Whole-percent rebuild progress; 100 when there is nothing to rebuild. */
+static inline uint32_t
+ec_rebuild_percent(uint64_t stripes_rebuilt, uint64_t num_stripes, uint32_t slots_to_rebuild)
+{
+	uint64_t total = num_stripes * slots_to_rebuild;
+
+	return total > 0 ? (uint32_t)((stripes_rebuilt * 100) / total) : 100;
+}
+
 /* Scrub progress snapshot; percent is derived at the RPC marshaller. */
 struct ec_scrub_progress {
 	uint32_t current_region;
@@ -2095,11 +2117,11 @@ void ec_drain_deferred_unregister(struct ec_bdev *ec);
 /* Reconstruction (ISA-L wrappers). Used by io, rmw, and rebuild paths. */
 int ec_reconstruct_data_chunk(const struct ec_bdev *ec,
 			      uint8_t *src_bufs[EC_MAX_BASE_BDEVS],
-			      uint8_t *out_buf, uint32_t failed_slot,
-			      uint64_t chunk_len);
+			      uint64_t src_slots, uint8_t *out_buf,
+			      uint32_t failed_slot, uint64_t chunk_len);
 int ec_reconstruct_multi_data(const struct ec_bdev *ec,
 			      uint8_t *src_bufs[EC_MAX_BASE_BDEVS],
-			      uint8_t *out_bufs[],
+			      uint64_t src_slots, uint8_t *out_bufs[],
 			      const uint32_t failed_data_slots[],
 			      uint32_t f, uint64_t chunk_len);
 
